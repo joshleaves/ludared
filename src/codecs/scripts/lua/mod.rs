@@ -54,7 +54,7 @@ impl LuaCodec {
     for name in REQUIRED_FUNCTIONS {
       let _: mlua::Function = module
         .get(name)
-        .map_err(|_| ScriptError::InvalidCodecFunction(name.into()))?;
+        .map_err(|_| ScriptError::InvalidCodecFunction(id.clone(), name.into()))?;
     }
 
     Ok(Self {
@@ -101,10 +101,10 @@ impl LuaCodec {
   ///
   /// The constructor proved every entry point is there, so this only fails if the
   /// file was rewritten underneath the codec between discovery and the call.
-  fn entry(module: &mlua::Table, name: &str) -> Result<mlua::Function, ScriptError> {
+  fn entry(id: &String, module: &mlua::Table, name: &str) -> Result<mlua::Function, ScriptError> {
     module
       .get(name)
-      .map_err(|_| ScriptError::InvalidCodecFunction(name.into()))
+      .map_err(|_| ScriptError::InvalidCodecFunction(id.clone(), name.into()))
   }
 
   /// The codec arguments as its script sees them: the string it was handed, or
@@ -180,7 +180,7 @@ impl Codec for LuaCodec {
 
   fn can_handle(&self, data: &[u8]) -> Result<CodecHandlingConfidence, CodecError> {
     let handled: String = self.with_module(|lua, module| {
-      let can_handle = Self::entry(module, "can_handle")?;
+      let can_handle = Self::entry(&self.id, module, "can_handle")?;
       Ok(can_handle.call(lua.create_string(data)?)?)
     })?;
 
@@ -195,7 +195,7 @@ impl Codec for LuaCodec {
 
   fn decode_name(&self, args: Option<&str>) -> Result<String, CodecError> {
     self.with_module(|lua, module| {
-      let decode_name = Self::entry(module, "decode_name")?;
+      let decode_name = Self::entry(&self.id, module, "decode_name")?;
 
       Ok(decode_name.call(Self::args(lua, args)?)?)
     })
@@ -207,7 +207,7 @@ impl Codec for LuaCodec {
   )]
   fn decode(&self, data: &[u8], args: Option<&str>) -> Result<Vec<DecodedArtifact>, CodecError> {
     self.with_module(|lua, module| {
-      let decode = Self::entry(module, "decode")?;
+      let decode = Self::entry(&self.id, module, "decode")?;
       let data = lua.create_string(data)?;
       let args = Self::args(lua, args)?;
 
@@ -226,7 +226,7 @@ impl Codec for LuaCodec {
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
     self.with_module(|lua, module| {
-      let encode = Self::entry(module, "encode")?;
+      let encode = Self::entry(&self.id, module, "encode")?;
       let original = lua.create_string(&original)?;
       let artifacts = Self::artifact_table(lua, artifacts)?;
       let args = Self::args(lua, args)?;

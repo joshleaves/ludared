@@ -17,6 +17,6 @@ pub enum ScriptError {
   #[error("Invalid codec confidence '{0}': expected 'no', 'possible', 'likely' or 'certain'")]
   InvalidCodecConfidence(String),
 
-  #[error("Missing or invalid Lua codec function '{0}'")]
-  InvalidCodecFunction(String),
+  #[error("Missing or invalid Lua codec function in {0}: '{1}'")]
+  InvalidCodecFunction(String, String),
 }
