@@ -23,22 +23,25 @@ const CODEC_ID: &str = "std/cdrom/mode/mode2_xa";
 const CODEC_NAME: &str = "CD-ROM Mode 2 XA (2352-byte sectors)";
 const CODEC_DESC: &str = r#"Raw CD-ROM Mode 2 XA sector converter
 
-Extracts a 2048-byte-per-sector ISO-compatible stream into data.bin.
-For Form 2 sectors, data.bin retains the first 2048 payload bytes and
-xa_data.bin stores the remaining 276 bytes. The four unique XA subheader bytes
-per sector are stored in xa_subheaders.bin. The submode bit identifies Form 2
-sectors whose additional payload bytes are stored in xa_data.bin.
+Raw mode concatenates complete payloads in sector order into data.bin
+(2048 bytes for Form 1, 2324 for Form 2). Rebuild preserves the pristine
+sector layout and rejects size changes. Use ISO mode for file relocation.
 
 Rebuilding repeats each subheader, regenerates canonical sector headers,
 and recalculates EDC and (for Form 1) ECC. Form 2 sectors with omitted EDC
 are not supported for lossless reconstruction.
+
+In ISO mode, shorter files keep their original sector prefix. Growth requires
+homogeneous XA subheaders or a repeating
+channel, submode and coding pattern observed at least twice. Form 2 sectors
+require complete 2324-byte payloads. Irregular streams cannot grow.
 
 Arguments (JSON):
   start_lba (default: 0)
     Logical block address of the first sector. MSF = LBA + 150 frames.
   filesystem (default: raw)
     Available:
-      - raw:     Produces a flat 2048-byte/sector data image
+      - raw:     Extracts complete sector payloads into data.bin
       - iso9660: Extract files using std/cdrom/filesystem/iso9660
 
 Presets:
@@ -114,6 +117,85 @@ fn encode_sector(
   Ok(sector)
 }
 
+type RawParts = (Vec<u8>, HashMap<usize, [u8; 276]>, Vec<u8>);
+
+#[derive(Clone, Copy)]
+enum Payloads {
+  Raw,
+  Iso,
+  HeadersOnly,
+}
+
+fn read_raw(data: &[u8], payloads: Payloads) -> Result<RawParts, CodecError> {
+  if !data.len().is_multiple_of(RAW_SECTOR_SIZE) {
+    return Err(CodecError::Message(
+      "Input size is not a multiple of 2352".into(),
+    ));
+  }
+
+  let sector_count = data.len() / RAW_SECTOR_SIZE;
+  let mut user_data = if matches!(payloads, Payloads::HeadersOnly) {
+    Vec::new()
+  } else {
+    Vec::with_capacity(sector_count * FORM1_USER_SIZE)
+  };
+  let mut xa_data = HashMap::<usize, [u8; 276]>::new();
+  let mut xa_subheaders = Vec::with_capacity(sector_count * SUBHEADER_SIZE);
+
+  for (index, sector) in data.as_chunks::<RAW_SECTOR_SIZE>().0.iter().enumerate() {
+    if !sector.starts_with(&CDROM_SECTOR_MAGIC) {
+      return Err(CodecError::Message(format!(
+        "Invalid sync pattern in sector {index}"
+      )));
+    }
+
+    if sector[15] != MODE2 {
+      return Err(CodecError::Message(format!(
+        "Expected MODE2 sector at {index}, found mode {}",
+        sector[15]
+      )));
+    }
+
+    if sector[16..20] != sector[20..24] {
+      return Err(CodecError::Message(format!(
+        "Invalid XA subheader duplication in sector {index}"
+      )));
+    }
+
+    if !looks_like_xa(sector) {
+      return Err(CodecError::Message(format!(
+        "Invalid or omitted XA EDC in sector {index}"
+      )));
+    }
+
+    let subheader = &sector[16..20];
+    if !matches!(payloads, Payloads::Raw) {
+      xa_subheaders.extend_from_slice(subheader);
+    }
+
+    match payloads {
+      Payloads::HeadersOnly => continue,
+      Payloads::Raw => {
+        user_data.extend_from_slice(&sector[24..24 + raw::payload_size(subheader)]);
+        continue;
+      }
+      Payloads::Iso => {}
+    }
+    user_data.extend_from_slice(&sector[24..24 + FORM1_USER_SIZE]);
+
+    if is_form2(subheader) {
+      xa_data.insert(
+        index,
+        sector[24 + FORM1_USER_SIZE..24 + FORM2_USER_SIZE]
+          .try_into()
+          .map_err(|_| CodecError::Message("Unreachable: Invalid XA data size".into()))?,
+      );
+    }
+  }
+
+  Ok((user_data, xa_data, xa_subheaders))
+}
+
 impl Codec for Mode2Xa {
   fn id(&self) -> &str {
     CODEC_ID
@@ -166,11 +248,6 @@ impl Codec for Mode2Xa {
     Ok("mode2_xa".to_owned())
   }
 
-  /// Extracts a fixed-width 2048-byte stream and separate Form 2 payloads.
-  ///
-  /// Form 2 positions in data.bin are zero-filled placeholders. The original
-  /// Form 2 data is kept in xa_data.bin; subheaders.bin stores four bytes per
-  /// sector. EDC/ECC are regenerated on encoding.
   /// `start_lba` is accepted but does not affect extraction.
   #[cfg_attr(
     feature = "profiling",
@@ -179,81 +256,49 @@ impl Codec for Mode2Xa {
   fn decode(&self, data: &[u8], args: Option<&str>) -> Result<Vec<DecodedArtifact>, CodecError> {
     let mode2_xa_args = Mode2XaCodecArgs::from_args(args)?;
 
-    if !data.len().is_multiple_of(RAW_SECTOR_SIZE) {
-      return Err(CodecError::Message(
-        "Input size is not a multiple of 2352".into(),
-      ));
-    }
-
-    let sector_count = data.len() / RAW_SECTOR_SIZE;
-    let mut user_data = Vec::with_capacity(sector_count * FORM1_USER_SIZE);
-    let mut xa_data = HashMap::<usize, [u8; 276]>::new();
-    // let mut xa_data = Vec::new();
-    let mut xa_subheaders = Vec::with_capacity(sector_count * SUBHEADER_SIZE);
-
-    for (index, sector) in data.as_chunks::<RAW_SECTOR_SIZE>().0.iter().enumerate() {
-      if !sector.starts_with(&CDROM_SECTOR_MAGIC) {
-        return Err(CodecError::Message(format!(
-          "Invalid sync pattern in sector {index}"
-        )));
-      }
-
-      if sector[15] != MODE2 {
-        return Err(CodecError::Message(format!(
-          "Expected MODE2 sector at {index}, found mode {}",
-          sector[15]
-        )));
-      }
-
-      if sector[16..20] != sector[20..24] {
-        return Err(CodecError::Message(format!(
-          "Invalid XA subheader duplication in sector {index}"
-        )));
-      }
-
-      if !looks_like_xa(sector) {
-        return Err(CodecError::Message(format!(
-          "Invalid or omitted XA EDC in sector {index}"
-        )));
-      }
-
-      let subheader = &sector[16..20];
-      xa_subheaders.extend_from_slice(subheader);
-
-      user_data.extend_from_slice(&sector[24..24 + FORM1_USER_SIZE]);
-
-      if is_form2(subheader) {
-        xa_data.insert(
-          index,
-          sector[24 + FORM1_USER_SIZE..24 + FORM2_USER_SIZE]
-            .try_into()
-            .map_err(|_| CodecError::Message("Unreachable: Invalid XA data size".into()))?,
-        );
-      }
-    }
+    let (user_data, xa_data, xa_subheaders) = read_raw(
+      data,
+      match mode2_xa_args.filesystem {
+        CdRomFileSystem::Raw => Payloads::Raw,
+        CdRomFileSystem::Iso9660 => Payloads::Iso,
+      },
+    )?;
 
     match mode2_xa_args.filesystem {
-      CdRomFileSystem::Raw => raw::decode_xa_raw(user_data, &xa_data, xa_subheaders),
+      CdRomFileSystem::Raw => Ok(vec![DecodedArtifact {
+        name: "data.bin".into(),
+        data: user_data,
+      }]),
       CdRomFileSystem::Iso9660 => iso9660::decode_xa_iso9660(&user_data, &xa_data, &xa_subheaders),
     }
   }
 
-  /// Rebuilds XA sectors from fixed-width user data, Form 2 data and subheaders.
+  /// Rebuilds XA sectors from payload artifacts and pristine subheaders.
   #[cfg_attr(
     feature = "profiling",
     tracing::instrument(skip_all, fields(codec_id = %self.id(), operation = %"encode"))
   )]
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
     let mode2_xa_args = Mode2XaCodecArgs::from_args(args)?;
 
+    let (logical, xa_data, subheaders) = read_raw(
+      &pristine,
+      match mode2_xa_args.filesystem {
+        CdRomFileSystem::Raw => Payloads::HeadersOnly,
+        CdRomFileSystem::Iso9660 => Payloads::Iso,
+      },
+    )?;
+    drop(pristine);
     match mode2_xa_args.filesystem {
-      CdRomFileSystem::Raw => raw::encode_xa_raw(artifacts, &mode2_xa_args),
-      CdRomFileSystem::Iso9660 => iso9660::encode_xa_iso9660(artifacts, &mode2_xa_args),
+      CdRomFileSystem::Raw => raw::encode_xa_raw(artifacts, &subheaders, &mode2_xa_args),
+      CdRomFileSystem::Iso9660 => {
+        iso9660::encode_xa_iso9660(logical, &xa_data, &subheaders, artifacts, &mode2_xa_args)
+      }
     }
   }
 }

@@ -65,7 +65,6 @@ by the fixture script and is dedicated to the public domain under CC0 1.0.
 
 - **Raw BIN SHA-256:** `4d8baeb16c66cfb4df7994afe5047a546351a3877ac7b428352ca9b0fb9b4646`
 - **Cooked ISO SHA-256:** `8659913b31c6fb3c3b47ba6b6a1f28e7a50a462dfc7bd7caed85f147a0198f33`
-- **Independent ISO metadata SHA-256:** `4025e86d7968d4e96f9496b43b46c6a46c6645b14feeeb57168fbcf8aea20618`
 
 ### Tools and reproduction
 
@@ -80,7 +79,7 @@ Video CD. Its source archive is
 `67515fefb9829d054beae40f3e840309be60cda7d68753cafdd526727758f67a`). The
 encoder routine writes sector sync, BCD MSF header, Mode 2 subheader, EDC and
 ECC. `generate_mode2_xa.py` requires both pinned tool versions and generates
-all file contents, XA metadata, sector manifest, and expected ISO metadata.
+all file contents, XA sector information, and a sector manifest.
 
 Build VCDImager 2.0.1 (with its libcdio/libiso9660/libpopt/libxml2 development
 dependencies) and cdrtools 3.02a09. Then run from the repository root:
@@ -96,8 +95,8 @@ creates the cooked ISO with `-iso-level 1 -no-pad -xa`, normalizes volatile
 PVD fields and the non-filesystem producer record, adds the XA file numbers
 and Form 2 file attribute, then encodes
 each 2048-byte sector payload with VCDImager's sector API. The ISO directory
-records and expected `ISO9660.json` are parsed by the independent Python
-generator; `isoinfo -R -l` independently lists the same directory tree.
+records are parsed by the independent Python generator; `isoinfo -R -l`
+independently lists the same directory tree.
 
 ### Source files and sector layout
 
@@ -132,51 +131,28 @@ would contradict the XA metadata.
 | 29 | `XA/FORM2.BIN` | Form 2 | file 3/channel 1, `A9` |
 
 This gives 29 Form 1 sectors and one Form 2 sector. The `PLAIN.TXT` XA
-directory entry uses the cdrtools default Form 1 attributes and file number 0,
-so it has no `.XA` sidecar. `FORM1.BIN` has Form 1 XA attributes and file
-number 2; `FORM2.BIN` has Form 2 XA attributes and file number 3. Both use
-non-default XA channel values, so their `.XA` sidecars are expected.
+directory entry uses the cdrtools default Form 1 attributes and file number 0.
+`FORM1.BIN` has Form 1 XA attributes and file number 2; `FORM2.BIN` has Form 2
+XA attributes and file number 3. Both use non-default XA channel values,
+which rebuild reads from the pristine.
 
 ### Expected decoded artifacts
 
-The `raw` mode returns `data.bin` (the cooked 61,440-byte ISO), a 280-byte
-`xa_data.bin` record for LSN 29 (little-endian sector index plus the 276-byte
-Form 2 extension), and 120 bytes of subheaders (four bytes per sector).
-The `iso9660` mode returns `XA.json`, independently generated `ISO9660.json`,
-the three files, and sidecars `XA/FORM1.BIN.XA` (`03 08 00 03 89 00`) and
-`XA/FORM2.BIN.XA` (`01 A9 00`). There is no sidecar for `PLAIN.TXT`.
-
-`XA.json` is exactly:
-
-```json
-{
-  "file_number": {
-    "XA/FORM1.BIN": 2,
-    "XA/FORM2.BIN": 3
-  }
-}
-```
-
-Expected decoded artifacts:
+Raw `data.bin` contains the cooked ISO followed by the extra 276 payload
+bytes of the last sector (LSN 29). The `iso9660` mode returns the three files, including the
+complete 2324-byte Form 2 payload. XA subheaders, file numbers and ISO layout
+come from the pristine when rebuilding.
 
 | Mode | Artifact | Size | SHA-256 |
 | --- | --- | ---: | --- |
-| raw | `data.bin` | 61440 | `8659913b31c6fb3c3b47ba6b6a1f28e7a50a462dfc7bd7caed85f147a0198f33` |
-| raw | `xa_data.bin` | 280 | `cfc047774e814268cf177e172716d3a040e68abb3ee3b1d5ae7fe17c7c7bc932` |
-| raw | `xa_subheaders.bin` | 120 | `b21ccdbba33170681ab5670532b18036cc531a709527fda8e6419f35c3c71117` |
-| iso9660 | `XA.json` | 71 | `fc3938de9ec230228efe615a6793ebbc73623863a54efb4c1e11c57758ef2513` |
-| iso9660 | `ISO9660.json` | 4148 | `4025e86d7968d4e96f9496b43b46c6a46c6645b14feeeb57168fbcf8aea20618` |
+| raw | `data.bin` | 61716 | `dd7a0d9a7ddbf8bf28f50d94a32f6873eeeae6b5f93b0bcedc571bf3210e2c7d` |
 | iso9660 | `PLAIN.TXT` | 3000 | `d27ce922a6279c04fa85c64fae72e67d8339d15eaaa81e4b733f6ce674e38bc2` |
 | iso9660 | `XA/FORM1.BIN` | 4096 | `6c0294b06b53f1e89f9978a127bf9ee4182239125570f700aa47f39d79a6d278` |
 | iso9660 | `XA/FORM2.BIN` | 2324 | `0a60471b6924903e2a8f0e33d9dc156997b56579c2fb4f1f287abd7dc23fd467` |
-| iso9660 | `XA/FORM1.BIN.XA` | 6 | `09ba661a81cb2e05f4cf9f66f7e49980d68e67f352be3d22d2c5630e8996bec4` |
-| iso9660 | `XA/FORM2.BIN.XA` | 3 | `d68ac288c7f961c40703dcf301d84e713fe6e65bd6ccbbadffb27dd7093f2df2` |
 
 Expected file hashes come from the generated source files plus the separately
-specified Form 2 extension bytes. The ISO metadata JSON is built directly from
-the independently mastered ISO's PVD, path tables, directory records, and XA
-System Use Information, not from Ludared. The E2E encode inputs are explicit
-source artifacts in `mode2_xa.rs`; they do not decode the BIN fixture first.
+specified Form 2 extension bytes. The E2E encode inputs are explicit source
+artifacts in `mode2_xa.rs`; they do not decode the BIN fixture first.
 
 ## `iso9660_golden.iso`
 
@@ -220,11 +196,9 @@ under test:
   rebuild is required to be the input's own bytes, so the golden expectation
   is the fixture, not a codec output.
 
-The one value recorded from a run of the codec is `ISO9660.json`'s hash, which
-pins the metadata artifact's format, and the modified-rebuild hash, which pins
-what a grown `DATA.BIN` rebuilds to. Both are documented as recorded there;
-the modified rebuild was verified file by file against the unchanged decode
-before it was pinned (only `DATA.BIN` changed, and it holds the grown bytes).
+The modified-rebuild hash pins what a grown `DATA.BIN` rebuilds to. That image
+was verified file by file against the unchanged decode before its hash was
+pinned (only `DATA.BIN` changed, and it holds the grown bytes).
 
 ## `udf_golden.iso`
 
@@ -255,10 +229,9 @@ image bytes. The committed image hash and E2E goldens pin the checked-in bytes.
 
 Independent `bsdtar -tf` lists the ISO 9660 bridge view, and `bsdtar -xOf`
 extracts both source files with the hashes above. The E2E decode golden checks
-the UDF-root artifact set (`UDF.json`, `DATA.BIN`, and `DIR_A/NOTE.TXT`); there
+the UDF-root artifact set (`DATA.BIN` and `DIR_A/NOTE.TXT`); there
 is one artifact for each non-empty file shared by the two filesystems. The
 canonical rebuild is bit-exact. The growth golden pins the rebuild after
 `DATA.BIN` becomes 1200 bytes of `0xA5`.
 
-- **Decoded `UDF.json` SHA-256:** `7928bf917cd7dac153d500a03b7f49e8c5cba5b92e5921de89f7d14c98470895`
 - **Grown rebuild SHA-256:** `4975ba8d610147cf7e9fc6fa36a0b31fec862d72eb7aaa13b3ab241575ebfe92`

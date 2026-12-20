@@ -10,11 +10,9 @@
 //! - <https://www.3dbrew.org/wiki/SARC>
 //! - <https://problemkaputt.de/gbatek.htm#3dsfilesarchivesarc>
 //!
-//! The rebuild preserves the decoded node order, name table and data offsets
-//! while they still describe the artifacts, so an unmodified rebuild is
-//! byte-identical. When a name changes the hashes are recomputed and the nodes
-//! are sorted by hash; when a file changes size the data area is laid out again
-//! on 0x80-byte boundaries.
+//! The rebuild preserves node order, names and data offsets from the pristine
+//! archive while they fit the replacement files. When a file changes size the
+//! data area is laid out again on 0x80-byte boundaries.
 
 use super::super::n3ds::common::align_up;
 use super::{
@@ -34,19 +32,13 @@ const CODEC_ID: &str = "std/nintendo/container/sarc";
 const CODEC_NAME: &str = "Nintendo SARC archive";
 const CODEC_DESC: &str = r#"Nintendo SARC archive
 
-Extracts a SARC archive into:
-- SARC.json: header fields, node hashes and attributes, the raw name table and
-  the file layout, including non-zero padding, so an unmodified rebuild stays
-  byte-identical.
-- One artifact per file, under files/ with its full path. Names may contain
-  slashes and therefore describe a directory tree.
+Extracts one artifact per file, under files/ with its full path. Names may
+contain slashes and therefore describe a directory tree.
 
-Nodes are normally sorted by filename hash. Rebuilding preserves that order,
-the stored hashes and the data offsets while they still describe the artifacts.
-When a name changes the hashes are recomputed and the nodes are re-sorted by
-hash; when a file changes size the data area is laid out again on 0x80-byte
-boundaries. Unnamed nodes keep their hash and are exposed under a synthetic
-artifact name recorded in SARC.json.
+Nodes are normally sorted by filename hash. Rebuilding reads their order,
+stored hashes, name table and non-zero padding from the pristine archive.
+When a file changes size the data area is laid out again on 0x80-byte
+boundaries. Unnamed nodes keep their hash and use a stable synthetic name.
 
 No arguments.
 "#;
@@ -61,7 +53,6 @@ const NODE_SIZE: usize = 0x10;
 const HAS_NAME: u32 = 0x0100_0000;
 const NAME_MASK: u32 = 0x00FF_FFFF;
 const DATA_ALIGN: u64 = 0x80;
-const METADATA_NAME: &str = "SARC.json";
 
 pub(crate) struct Sarc;
 
@@ -131,19 +122,6 @@ struct SarcMetadata {
   trailing_zeros: u64,
   /// Nodes in table order.
   nodes: Vec<NodeMetadata>,
-}
-
-impl SarcMetadata {
-  fn to_json(&self) -> Result<Vec<u8>, CodecError> {
-    serde_json::to_vec_pretty(self)
-      .map_err(|err| CodecError::Message(format!("Could not write the SARC metadata: {err}")))
-  }
-
-  fn from_json(json: &[u8]) -> Result<Self, CodecError> {
-    serde_json::from_slice(json).map_err(|err| {
-      CodecError::Message(format!("Could not read the SARC metadata artifact: {err}"))
-    })
-  }
 }
 
 /// The fixed archive header, before the SFAT chunk.
@@ -474,6 +452,105 @@ struct WorkNode<'a> {
   data_end: u32,
 }
 
+fn artifact_paths(parsed: &ParsedSarc) -> Result<Vec<String>, CodecError> {
+  let mut paths = Vec::with_capacity(parsed.nodes.len());
+  let mut used_names = HashSet::with_capacity(parsed.nodes.len());
+  let mut unnamed_count = 0usize;
+  for (index, node) in parsed.nodes.iter().enumerate() {
+    let path = if let Some(name) = &node.name {
+      if name.is_empty() {
+        return Err(CodecError::Message(format!(
+          "SARC node {index} has an empty name, which cannot produce an artifact"
+        )));
+      }
+      validate_relative_path(name, "SARC file")?;
+      name.clone()
+    } else {
+      let mut candidate = format!("_sarc_unnamed_{:08x}", node.hash);
+      if !used_names.insert(candidate.clone()) {
+        candidate = format!("_sarc_unnamed_{:08x}_{unnamed_count}", node.hash);
+        if !used_names.insert(candidate.clone()) {
+          return Err(CodecError::DuplicateArtifact(format!(
+            "{FILES_PREFIX}{candidate}"
+          )));
+        }
+      }
+      unnamed_count += 1;
+      candidate
+    };
+    if node.name.is_some() && !used_names.insert(path.clone()) {
+      return Err(CodecError::DuplicateArtifact(format!(
+        "{FILES_PREFIX}{path}"
+      )));
+    }
+    paths.push(path);
+  }
+  validate_file_paths(paths.iter().map(String::as_str))?;
+  Ok(paths)
+}
+
+fn extract_metadata(data: &[u8]) -> Result<SarcMetadata, CodecError> {
+  let parsed = parse(data)?;
+  let paths = artifact_paths(&parsed)?;
+  let header = &parsed.header;
+  let data_offset = header.data_offset as usize;
+  let name_table = data
+    .get(parsed.name_table_start..parsed.name_table_start + parsed.name_table_len)
+    .ok_or_else(|| CodecError::Message("SARC name table exceeds the input".to_owned()))?;
+  let header_extra = &data[HEADER_SIZE..header.header_size as usize];
+  let sfat_extra = &data
+    [header.sfat_offset + SFAT_HEADER_SIZE..header.sfat_offset + header.sfat_header_size as usize];
+  let sfnt_extra = &data
+    [header.sfnt_offset + SFNT_HEADER_SIZE..header.sfnt_offset + header.sfnt_header_size as usize];
+  let (trailing, trailing_zeros) = split_trailing(&data[header.total_size as usize..]);
+  let mut ranges: Vec<(usize, usize)> = parsed
+    .nodes
+    .iter()
+    .filter(|node| node.data_end > node.data_start)
+    .map(|node| {
+      (
+        data_offset + node.data_start as usize,
+        data_offset + node.data_end as usize,
+      )
+    })
+    .collect();
+  let nodes = parsed
+    .nodes
+    .iter()
+    .zip(paths)
+    .map(|(node, path)| NodeMetadata {
+      name: node.name.clone(),
+      name_raw: node.name_raw.clone(),
+      artifact: node.name.is_none().then_some(path),
+      hash: node.hash,
+      attributes: node.attributes,
+      name_offset: node.name_offset,
+      data_start: node.data_start,
+      data_end: node.data_end,
+    })
+    .collect();
+  Ok(SarcMetadata {
+    endian: header.endian,
+    header_size: header.header_size,
+    version: header.version,
+    reserved: header.reserved,
+    data_offset: header.data_offset,
+    header_extra: hex_or_empty(header_extra),
+    hash_multiplier: header.hash_multiplier,
+    sfat_header_size: header.sfat_header_size,
+    sfat_extra: hex_or_empty(sfat_extra),
+    sfnt_header_size: header.sfnt_header_size,
+    sfnt_reserved: header.sfnt_reserved,
+    sfnt_extra: hex_or_empty(sfnt_extra),
+    name_table: hex::encode(name_table),
+    data_size: header.total_size - header.data_offset,
+    gaps: collect_gaps(data, data_offset, header.total_size as usize, &mut ranges)?,
+    trailing,
+    trailing_zeros,
+    nodes,
+  })
+}
+
 impl Codec for Sarc {
   fn id(&self) -> &str {
     CODEC_ID
@@ -513,41 +590,10 @@ impl Codec for Sarc {
     let header = &parsed.header;
     let data_offset = header.data_offset as usize;
 
-    let mut artifacts = Vec::with_capacity(parsed.nodes.len() + 1);
-    let mut nodes = Vec::with_capacity(parsed.nodes.len());
-    let mut artifact_paths = Vec::with_capacity(parsed.nodes.len());
-    let mut used_names = HashSet::with_capacity(parsed.nodes.len());
-    let mut unnamed_count = 0usize;
+    let paths = artifact_paths(&parsed)?;
+    let mut artifacts = Vec::with_capacity(parsed.nodes.len());
 
-    for (index, node) in parsed.nodes.iter().enumerate() {
-      let artifact_path = if let Some(name) = &node.name {
-        if name.is_empty() {
-          return Err(CodecError::Message(format!(
-            "SARC node {index} has an empty name, which cannot produce an artifact"
-          )));
-        }
-        validate_relative_path(name, "SARC file")?;
-        name.clone()
-      } else {
-        let mut candidate = format!("_sarc_unnamed_{:08x}", node.hash);
-        if !used_names.insert(candidate.clone()) {
-          candidate = format!("_sarc_unnamed_{:08x}_{unnamed_count}", node.hash);
-          if !used_names.insert(candidate.clone()) {
-            return Err(CodecError::DuplicateArtifact(format!(
-              "{FILES_PREFIX}{candidate}"
-            )));
-          }
-        }
-        unnamed_count += 1;
-        candidate
-      };
-      if node.name.is_some() && !used_names.insert(artifact_path.clone()) {
-        return Err(CodecError::DuplicateArtifact(format!(
-          "{FILES_PREFIX}{artifact_path}"
-        )));
-      }
-      artifact_paths.push(artifact_path.clone());
-
+    for (node, artifact_path) in parsed.nodes.iter().zip(&paths) {
       let start = data_offset
         .checked_add(node.data_start as usize)
         .ok_or_else(|| CodecError::Message("SARC file offset overflows".to_owned()))?;
@@ -563,69 +609,8 @@ impl Codec for Sarc {
         name: format!("{FILES_PREFIX}{artifact_path}"),
         data: bytes.to_vec(),
       });
-
-      nodes.push(NodeMetadata {
-        name: node.name.clone(),
-        name_raw: node.name_raw.clone(),
-        artifact: node.name.is_none().then(|| artifact_path.clone()),
-        hash: node.hash,
-        attributes: node.attributes,
-        name_offset: node.name_offset,
-        data_start: node.data_start,
-        data_end: node.data_end,
-      });
     }
-    validate_file_paths(artifact_paths.iter().map(String::as_str))?;
 
-    let name_table = data
-      .get(parsed.name_table_start..parsed.name_table_start + parsed.name_table_len)
-      .ok_or_else(|| CodecError::Message("SARC name table exceeds the input".to_owned()))?;
-    let header_extra = &data[HEADER_SIZE..header.header_size as usize];
-    let sfat_extra = &data[header.sfat_offset + SFAT_HEADER_SIZE
-      ..header.sfat_offset + header.sfat_header_size as usize];
-    let sfnt_extra = &data[header.sfnt_offset + SFNT_HEADER_SIZE
-      ..header.sfnt_offset + header.sfnt_header_size as usize];
-    let (trailing, trailing_zeros) = split_trailing(&data[header.total_size as usize..]);
-    let mut ranges: Vec<(usize, usize)> = parsed
-      .nodes
-      .iter()
-      .filter(|node| node.data_end > node.data_start)
-      .map(|node| {
-        (
-          data_offset + node.data_start as usize,
-          data_offset + node.data_end as usize,
-        )
-      })
-      .collect();
-
-    let metadata = SarcMetadata {
-      endian: header.endian,
-      header_size: header.header_size,
-      version: header.version,
-      reserved: header.reserved,
-      data_offset: header.data_offset,
-      header_extra: hex_or_empty(header_extra),
-      hash_multiplier: header.hash_multiplier,
-      sfat_header_size: header.sfat_header_size,
-      sfat_extra: hex_or_empty(sfat_extra),
-      sfnt_header_size: header.sfnt_header_size,
-      sfnt_reserved: header.sfnt_reserved,
-      sfnt_extra: hex_or_empty(sfnt_extra),
-      name_table: hex::encode(name_table),
-      data_size: header.total_size - header.data_offset,
-      gaps: collect_gaps(data, data_offset, header.total_size as usize, &mut ranges)?,
-      trailing,
-      trailing_zeros,
-      nodes,
-    };
-
-    artifacts.insert(
-      0,
-      DecodedArtifact {
-        name: METADATA_NAME.to_owned(),
-        data: metadata.to_json()?,
-      },
-    );
     Ok(artifacts)
   }
 
@@ -635,23 +620,14 @@ impl Codec for Sarc {
   )]
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
     trace!("Encoding Nintendo SARC archive");
     let _args = SarcCodecArgs::from_args(args)?;
 
-    let (metadata_artifact, file_artifacts) = artifacts.split_first().ok_or_else(|| {
-      CodecError::Message(format!("Expected a {METADATA_NAME} artifact, found none"))
-    })?;
-    if metadata_artifact.name != METADATA_NAME {
-      return Err(CodecError::Message(format!(
-        "Expected the first artifact to be {METADATA_NAME}, found {}",
-        metadata_artifact.name
-      )));
-    }
-    let metadata = SarcMetadata::from_json(&metadata_artifact.data)?;
+    let metadata = extract_metadata(&pristine)?;
     let endian = metadata.endian;
     let node_count = u16::try_from(metadata.nodes.len()).map_err(|_| {
       CodecError::Message("SARC metadata describes more than 65535 nodes".to_owned())
@@ -676,7 +652,7 @@ impl Codec for Sarc {
     }
 
     // Match artifacts to nodes and validate the names before touching layout.
-    let mut used = HashSet::with_capacity(file_artifacts.len());
+    let mut used = HashSet::with_capacity(artifacts.len());
     let mut work = Vec::with_capacity(metadata.nodes.len());
     for node in &metadata.nodes {
       let (artifact_path, raw_name) = if let Some(name) = &node.name {
@@ -700,7 +676,7 @@ impl Codec for Sarc {
         (artifact.to_owned(), None)
       };
       let expected = format!("{FILES_PREFIX}{artifact_path}");
-      let matching: Vec<&DecodedArtifact> = file_artifacts
+      let matching: Vec<&DecodedArtifact> = artifacts
         .iter()
         .filter(|artifact| artifact.name == expected)
         .collect();
@@ -728,7 +704,7 @@ impl Codec for Sarc {
         data_end: node.data_end,
       });
     }
-    for artifact in file_artifacts {
+    for artifact in artifacts {
       if !used.contains(&artifact.name) {
         return Err(CodecError::Message(format!(
           "Unexpected artifact: {}",
@@ -870,10 +846,55 @@ impl Codec for Sarc {
         }
       }
     }
+    let mut relocated_gaps = Vec::new();
     if !reuse_layout {
       debug!("SARC data layout recomputed: the decoded offsets no longer fit");
+      let mut physical: Vec<usize> = (0..work.len()).collect();
+      physical.sort_by_key(|&index| work[index].data_start);
+      let mut gaps_before = vec![Vec::<Vec<u8>>::new(); physical.len() + 1];
+      for gap in &metadata.gaps {
+        let bytes = decode_hex(&gap.data, "gap")?;
+        let start = u64::from(
+          gap
+            .offset
+            .checked_sub(metadata.data_offset)
+            .ok_or_else(|| {
+              CodecError::Message("SARC gap starts before the data area".to_owned())
+            })?,
+        );
+        let end = start
+          .checked_add(bytes.len() as u64)
+          .ok_or_else(|| CodecError::Message("SARC gap range overflows".to_owned()))?;
+        if end > u64::from(metadata.data_size) {
+          return Err(CodecError::Message(
+            "SARC gap exceeds the data area".to_owned(),
+          ));
+        }
+        let position = physical
+          .iter()
+          .position(|&index| u64::from(work[index].data_start) >= end)
+          .unwrap_or(physical.len());
+        let previous_end = position
+          .checked_sub(1)
+          .map_or(0, |previous| u64::from(work[physical[previous]].data_end));
+        if start < previous_end {
+          return Err(CodecError::Message("SARC gap overlaps a file".to_owned()));
+        }
+        gaps_before[position].push(bytes);
+      }
       let mut cursor = 0u64;
-      for node in &mut work {
+      for (position, gaps) in gaps_before.into_iter().enumerate() {
+        for bytes in gaps {
+          let length = bytes.len() as u64;
+          relocated_gaps.push((cursor, bytes));
+          cursor = cursor
+            .checked_add(length)
+            .ok_or_else(|| CodecError::Message("SARC data area overflows".to_owned()))?;
+        }
+        let Some(&index) = physical.get(position) else {
+          break;
+        };
+        let node = &mut work[index];
         let start = align_up(cursor, DATA_ALIGN)
           .ok_or_else(|| CodecError::Message("SARC data area overflows".to_owned()))?;
         node.data_start = u32::try_from(start).map_err(|_| {
@@ -892,6 +913,16 @@ impl Codec for Sarc {
     let mut data = vec![0u8; data_size as usize];
     if reuse_layout {
       write_gaps(&mut data, data_offset_u32, &metadata.gaps)?;
+    } else {
+      for (start, bytes) in relocated_gaps {
+        let start = usize::try_from(start)?;
+        data
+          .get_mut(start..start + bytes.len())
+          .ok_or_else(|| {
+            CodecError::Message("SARC relocated gap exceeds the data area".to_owned())
+          })?
+          .copy_from_slice(&bytes);
+      }
     }
     for node in &work {
       let start = node.data_start as usize;

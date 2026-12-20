@@ -21,8 +21,8 @@ return {
   ]],
   version = 1,
   -- Codec kind:
-  -- - "rebuild" reconstructs the entire file from scratch
-  -- - "patch" is passed the original file and applies modifications
+  -- - "rebuild" reconstructs the entire file from scratch, receiving the pristine parent
+  -- - "patch" modifies an existing parent artifact, receiving the current parent bytes
   kind = "rebuild",
 
   --- Determines whether this codec can handle the input.
@@ -56,7 +56,7 @@ return {
   end,
 
   --- Reconstructs the original file from its artifacts.
-  ---@param original string Original bytes (empty for rebuild codecs).
+  ---@param original string Pristine parent bytes (for rebuild) or current parent bytes (for patch).
   ---@param artifacts { name: string, data: string }[] Ordered artifacts.
   ---@param args string? Codec arguments.
   ---@return string

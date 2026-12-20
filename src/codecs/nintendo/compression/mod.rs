@@ -84,6 +84,7 @@ pub(crate) fn decode(
 
 pub(crate) fn encode(
   format: Format,
+  pristine: &[u8],
   artifacts: &[DecodedArtifact],
   args: Option<&str>,
 ) -> Result<Vec<u8>, CodecError> {
@@ -95,14 +96,14 @@ pub(crate) fn encode(
     Container::Darc => {
       wrapped = [DecodedArtifact {
         name: "DECOMPRESSED".to_owned(),
-        data: Darc.encode(Vec::new(), artifacts, None)?,
+        data: Darc.encode(lzss::decompress(pristine, format)?, artifacts, None)?,
       }];
       &wrapped
     }
     Container::Sarc => {
       wrapped = [DecodedArtifact {
         name: "DECOMPRESSED".to_owned(),
-        data: Sarc.encode(Vec::new(), artifacts, None)?,
+        data: Sarc.encode(lzss::decompress(pristine, format)?, artifacts, None)?,
       }];
       &wrapped
     }

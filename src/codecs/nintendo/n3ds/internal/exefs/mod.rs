@@ -11,11 +11,11 @@
 use crate::codecs::common::bytes::{read_field as field, read_u32_le as u32_le};
 use crate::codecs::common::hash::sha256;
 use crate::codecs::errors::CodecError;
-use crate::codecs::nintendo::n3ds::common::hex_field;
+
 use crate::codecs::{Codec, CodecHandlingConfidence, CodecKind, DecodedArtifact, LudaredCodecArgs};
 use log::debug;
 use log::trace;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 #[cfg(test)]
 mod tests;
@@ -24,15 +24,14 @@ const CODEC_ID: &str = "std/nintendo/3ds/internal/exefs";
 const CODEC_NAME: &str = "Nintendo 3DS ExeFS";
 const CODEC_DESC: &str = r#"Nintendo 3DS ExeFS (Executable Filesystem)
 
-Extracts an ExeFS image into:
-- ExeFS.json: header metadata, including the original file layout and any
-  non-zero padding, so an unmodified rebuild stays byte-identical.
-- One artifact per file, under its ExeFS name (.code, icon, banner, ...).
+Extracts one artifact per file, under its ExeFS name (.code, icon, banner, ...).
+The original layout, reserved bytes and non-zero padding come from the pristine
+image, so an unmodified rebuild stays byte-identical.
 
 Rebuilding recomputes the SHA-256 file hashes from the artifact bytes, so
 edited files stay consistent with the header. The original file offsets are
-reused while they still fit the artifacts; once a file changes size the layout
-is recomputed, placing files sequentially on 0x200-byte boundaries.
+reused while the files and preserved gaps fit. Otherwise files are placed
+sequentially on 0x200-byte boundaries without discarding non-zero gap bytes.
 
 This codec works on cleartext ExeFS images. An ExeFS extracted from an
 encrypted NCCH must be decrypted first; the codec does not perform the AES-CTR
@@ -50,7 +49,6 @@ const RESERVED_SIZE: usize = 0x20;
 const HASHES_OFFSET: usize = 0xC0;
 const HASH_SIZE: usize = 0x20;
 const FILE_ALIGN: u64 = 0x200;
-const METADATA_NAME: &str = "ExeFS.json";
 
 pub(crate) struct N3dsExeFs;
 
@@ -59,48 +57,6 @@ pub(crate) struct N3dsExeFs;
 pub(crate) struct N3dsExeFsCodecArgs {}
 
 impl LudaredCodecArgs for N3dsExeFsCodecArgs {}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct FileMetadata {
-  /// UTF-8 view of the 8-byte ExeFS name.
-  name: String,
-  /// Raw 8-byte name, recorded when it is not the canonical NUL-padded form.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  name_raw: Option<String>,
-  /// Offset from the end of the 0x200-byte header, as decoded.
-  offset: u64,
-  /// Non-zero gap bytes found between the previous file and this one.
-  /// Zero gaps are implicit from the offsets and not recorded.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  gap: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ExefsMetadata {
-  /// The 0x20 reserved bytes at 0xA0, hex-encoded.
-  reserved: String,
-  /// Zero padding after the last file.
-  trailing_zeros: u64,
-  /// Non-zero bytes after the last file, when present.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
-  trailing: Option<String>,
-  files: Vec<FileMetadata>,
-}
-
-impl ExefsMetadata {
-  fn to_json(&self) -> Result<Vec<u8>, CodecError> {
-    serde_json::to_vec_pretty(self)
-      .map_err(|err| CodecError::Message(format!("Could not write the ExeFS metadata: {err}")))
-  }
-
-  fn from_json(json: &[u8]) -> Result<Self, CodecError> {
-    serde_json::from_slice(json).map_err(|err| {
-      CodecError::Message(format!("Could not read the ExeFS metadata artifact: {err}"))
-    })
-  }
-}
 
 #[derive(Debug, Clone)]
 struct FileHeader {
@@ -180,7 +136,6 @@ fn hash_slot(index: usize) -> usize {
 fn name_artifact_error(name: &str) -> Option<CodecError> {
   if name.is_empty()
     || name.len() > NAME_SIZE
-    || name == METADATA_NAME
     || name == "."
     || name == ".."
     || name.contains('/')
@@ -196,6 +151,37 @@ fn name_artifact_error(name: &str) -> Option<CodecError> {
 fn has_duplicate_names(files: &[FileHeader]) -> bool {
   let mut names = std::collections::HashSet::with_capacity(files.len());
   files.iter().any(|file| !names.insert(file.name.as_str()))
+}
+
+fn read_pristine(data: &[u8]) -> Result<(Vec<FileHeader>, [u8; RESERVED_SIZE]), CodecError> {
+  let Some((files, reserved)) = parse_file_headers(data) else {
+    return Err(CodecError::Message(
+      "Not an ExeFS image: the file headers are malformed".to_owned(),
+    ));
+  };
+  if files.is_empty() {
+    return Err(CodecError::Message(
+      "Not an ExeFS image: the header declares no files".to_owned(),
+    ));
+  }
+  if has_duplicate_names(&files) {
+    return Err(CodecError::Message(
+      "ExeFS header contains duplicate file names, which cannot produce unique artifacts"
+        .to_owned(),
+    ));
+  }
+  let body_len = data.len() - HEADER_SIZE;
+  if layout_end(&files, body_len as u64).is_none() {
+    return Err(CodecError::Message(
+      "ExeFS files overlap or exceed the image size".to_owned(),
+    ));
+  }
+  for file in &files {
+    if let Some(error) = name_artifact_error(&file.name) {
+      return Err(error);
+    }
+  }
+  Ok((files, reserved))
 }
 
 impl Codec for N3dsExeFs {
@@ -279,156 +265,33 @@ impl Codec for N3dsExeFs {
     trace!("Decoding Nintendo 3DS ExeFS image");
     let _args = N3dsExeFsCodecArgs::from_args(args)?;
 
-    let Some((files, reserved)) = parse_file_headers(data) else {
-      return Err(CodecError::Message(
-        "Not an ExeFS image: the file headers are malformed".to_owned(),
-      ));
-    };
-    if files.is_empty() {
-      return Err(CodecError::Message(
-        "Not an ExeFS image: the header declares no files".to_owned(),
-      ));
-    }
-    if has_duplicate_names(&files) {
-      return Err(CodecError::Message(
-        "ExeFS header contains duplicate file names, which cannot produce unique artifacts"
-          .to_owned(),
-      ));
-    }
-    let body_len = data.len() - HEADER_SIZE;
-    let Some(files_end) = layout_end(&files, body_len as u64) else {
-      return Err(CodecError::Message(
-        "ExeFS files overlap or exceed the image size".to_owned(),
-      ));
-    };
-
-    let mut metadata = ExefsMetadata {
-      reserved: hex::encode(reserved),
-      trailing_zeros: 0,
-      trailing: None,
-      files: Vec::with_capacity(files.len()),
-    };
-
-    let mut artifacts = Vec::with_capacity(files.len() + 1);
+    let (files, _) = read_pristine(data)?;
     let body = &data[HEADER_SIZE..];
-    let mut previous_end = 0u64;
-    for file in &files {
-      if let Some(error) = name_artifact_error(&file.name) {
-        return Err(error);
-      }
-      let previous_end_usize = usize::try_from(previous_end)?;
-      let file_offset = usize::try_from(file.offset)?;
-      let gap = body.get(previous_end_usize..file_offset).ok_or_else(|| {
-        CodecError::Message(format!(
-          "ExeFS gap before {} is outside the image",
-          file.name
-        ))
-      })?;
-      let gap = (!gap.iter().all(|&byte| byte == 0)).then(|| hex::encode(gap));
-
-      metadata.files.push(FileMetadata {
-        name: file.name.clone(),
-        name_raw: (file.name_raw != canonical_name(&file.name)).then(|| hex::encode(file.name_raw)),
-        offset: file.offset,
-        gap,
-      });
-
-      let file_end = file
-        .offset
-        .checked_add(file.size)
-        .ok_or_else(|| CodecError::Message(format!("ExeFS file {} range overflows", file.name)))?;
-      let bytes = body
-        .get(usize::try_from(file.offset)?..usize::try_from(file_end)?)
-        .ok_or_else(|| {
-          CodecError::Message(format!("ExeFS file {} is outside the image", file.name))
-        })?
-        .to_vec();
+    let mut artifacts = Vec::with_capacity(files.len());
+    for file in files {
+      let end = file.offset + file.size;
       artifacts.push(DecodedArtifact {
-        name: file.name.clone(),
-        data: bytes,
+        name: file.name,
+        data: body[usize::try_from(file.offset)?..usize::try_from(end)?].to_vec(),
       });
-
-      previous_end = file.offset + file.size;
     }
-
-    let trailing = body
-      .get(usize::try_from(files_end)?..)
-      .ok_or_else(|| CodecError::Message("ExeFS trailing data is outside the image".to_owned()))?;
-    if trailing.iter().all(|&byte| byte == 0) {
-      metadata.trailing_zeros = trailing.len() as u64;
-    } else if !trailing.is_empty() {
-      metadata.trailing = Some(hex::encode(trailing));
-    }
-
-    artifacts.insert(
-      0,
-      DecodedArtifact {
-        name: METADATA_NAME.to_owned(),
-        data: metadata.to_json()?,
-      },
-    );
     Ok(artifacts)
   }
 
-  #[expect(
-    clippy::single_match_else,
-    reason = "Both branches construct and validate the file name differently"
-  )]
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
     trace!("Encoding Nintendo 3DS ExeFS image");
     let _args = N3dsExeFsCodecArgs::from_args(args)?;
 
-    let (metadata_artifact, files) = artifacts.split_first().ok_or_else(|| {
-      CodecError::Message(format!("Expected a {METADATA_NAME} artifact, found none"))
-    })?;
-    if metadata_artifact.name != METADATA_NAME {
-      return Err(CodecError::Message(format!(
-        "Expected the first artifact to be {METADATA_NAME}, found {}",
-        metadata_artifact.name
-      )));
-    }
-    let metadata = ExefsMetadata::from_json(&metadata_artifact.data)?;
-
-    if metadata.files.is_empty() || metadata.files.len() > MAX_FILES {
-      return Err(CodecError::Message(format!(
-        "ExeFS metadata describes {} files (expected between 1 and {MAX_FILES})",
-        metadata.files.len()
-      )));
-    }
-
-    let reserved = hex_field(&metadata.reserved, "reserved", RESERVED_SIZE)?;
-    let trailing = metadata
-      .trailing
-      .as_deref()
-      .map(|text| {
-        hex::decode(text).map_err(|err| {
-          CodecError::Message(format!(
-            "ExeFS metadata trailing is not valid hexadecimal: {err}"
-          ))
-        })
-      })
-      .transpose()?;
-
-    // Names must be representable in the fixed-width header and unique as
-    // artifact paths before matching bytes to metadata.
-    let mut metadata_names = std::collections::HashSet::with_capacity(metadata.files.len());
-    for file in &metadata.files {
-      if let Some(error) = name_artifact_error(&file.name) {
-        return Err(error);
-      }
-      if !metadata_names.insert(file.name.as_str()) {
-        return Err(CodecError::DuplicateArtifact(file.name.clone()));
-      }
-    }
-
-    // Match the artifacts to the metadata: every declared file exactly once.
-    let mut contents: Vec<&[u8]> = Vec::with_capacity(metadata.files.len());
-    for file in &metadata.files {
+    let (original_files, reserved) = read_pristine(&pristine)?;
+    let body = &pristine[HEADER_SIZE..];
+    let files = artifacts;
+    let mut contents: Vec<&[u8]> = Vec::with_capacity(original_files.len());
+    for file in &original_files {
       let matching: Vec<&[u8]> = files
         .iter()
         .filter(|artifact| artifact.name == file.name)
@@ -446,7 +309,7 @@ impl Codec for N3dsExeFs {
       }
     }
     for artifact in files {
-      if !metadata.files.iter().any(|file| file.name == artifact.name) {
+      if !original_files.iter().any(|file| file.name == artifact.name) {
         return Err(CodecError::Message(format!(
           "Unexpected artifact: {}",
           artifact.name
@@ -454,13 +317,30 @@ impl Codec for N3dsExeFs {
       }
     }
 
-    // Reuse the decoded layout while it still fits the artifacts; once a file
-    // changed size, recompute it with the makerom layout.
-    let mut offsets: Vec<u64> = Vec::with_capacity(metadata.files.len());
+    // Keep non-zero gaps whole when the preceding file changes size.
+    let mut original_end = 0;
+    let mut preserved_gaps = Vec::with_capacity(original_files.len());
+    for file in &original_files {
+      let gap = &body[original_end..usize::try_from(file.offset)?];
+      preserved_gaps.push(if gap.iter().any(|&b| b != 0) {
+        gap
+      } else {
+        &[]
+      });
+      original_end = usize::try_from(file.offset + file.size)?;
+    }
+    let trailing = &body[original_end..];
+
+    // Reuse the decoded layout while it still fits the artifacts and gaps;
+    // otherwise recompute it with the makerom alignment.
+    let mut offsets: Vec<u64> = Vec::with_capacity(original_files.len());
     let mut end = 0u64;
     let mut reusable = true;
-    for (file, bytes) in metadata.files.iter().zip(&contents) {
-      if file.offset < end {
+    for ((file, bytes), gap) in original_files.iter().zip(&contents).zip(&preserved_gaps) {
+      if end
+        .checked_add(gap.len() as u64)
+        .is_none_or(|minimum| file.offset < minimum)
+      {
         reusable = false;
         break;
       }
@@ -474,77 +354,40 @@ impl Codec for N3dsExeFs {
     if !reusable {
       offsets.clear();
       end = 0;
-      for bytes in &contents {
-        let offset = end
-          .checked_add(FILE_ALIGN - 1)
-          .map(|value| value / FILE_ALIGN * FILE_ALIGN)
-          .filter(|_| end != 0)
-          .unwrap_or(0);
+      for (index, (bytes, gap)) in contents.iter().zip(&preserved_gaps).enumerate() {
+        let minimum = end
+          .checked_add(gap.len() as u64)
+          .ok_or_else(|| CodecError::Message("ExeFS gap offset overflows".to_owned()))?;
+        let offset = if index == 0 {
+          minimum
+        } else {
+          minimum
+            .checked_add(FILE_ALIGN - 1)
+            .map(|value| value / FILE_ALIGN * FILE_ALIGN)
+            .ok_or_else(|| CodecError::Message("ExeFS file offset overflows".to_owned()))?
+        };
         offsets.push(offset);
-        end = offset + bytes.len() as u64;
+        end = offset
+          .checked_add(bytes.len() as u64)
+          .ok_or_else(|| CodecError::Message("ExeFS file end overflows".to_owned()))?;
       }
       debug!("ExeFS layout recomputed: the original offsets no longer fit");
     }
 
-    let mut header = [0u8; HEADER_SIZE];
-    header[RESERVED_OFFSET..RESERVED_OFFSET + RESERVED_SIZE].copy_from_slice(&reserved);
-
-    let mut image = Vec::new();
-    let mut position = 0u64;
-    for (index, ((file, bytes), offset)) in metadata
-      .files
+    let mut image = vec![0; HEADER_SIZE];
+    image[RESERVED_OFFSET..RESERVED_OFFSET + RESERVED_SIZE].copy_from_slice(&reserved);
+    for (index, ((file, bytes), offset)) in original_files
       .iter()
       .zip(&contents)
       .zip(&offsets)
       .enumerate()
     {
-      let name_raw = match &file.name_raw {
-        Some(raw) => {
-          let raw = hex_field(raw, "file name", NAME_SIZE)?;
-          let end = raw.iter().position(|&byte| byte == 0).unwrap_or(NAME_SIZE);
-          if raw[..end] != *file.name.as_bytes() {
-            return Err(CodecError::Message(format!(
-              "ExeFS metadata raw name of {} does not match its text name",
-              file.name
-            )));
-          }
-          raw
-        }
-        None => {
-          let raw = canonical_name(&file.name);
-          if raw[..file.name.len()] != *file.name.as_bytes() {
-            return Err(CodecError::Message(format!(
-              "ExeFS file name {:?} is not 8-bit encodable",
-              file.name
-            )));
-          }
-          raw.to_vec()
-        }
-      };
-
-      let gap = offset - position;
-      match &file.gap {
-        Some(gap_hex) => {
-          let gap_bytes = hex::decode(gap_hex).map_err(|err| {
-            CodecError::Message(format!(
-              "ExeFS metadata gap of {} is not valid hexadecimal: {err}",
-              file.name
-            ))
-          })?;
-          if gap_bytes.len() as u64 != gap {
-            return Err(CodecError::Message(format!(
-              "ExeFS metadata gap of {} is {} bytes, expected {gap}",
-              file.name,
-              gap_bytes.len()
-            )));
-          }
-          image.extend_from_slice(&gap_bytes);
-        }
-        None => image.extend(std::iter::repeat_n(0, usize::try_from(gap)?)),
-      }
-
+      let gap = preserved_gaps[index];
+      image.resize(HEADER_SIZE + usize::try_from(*offset)? - gap.len(), 0);
+      image.extend_from_slice(gap);
+      let header = &mut image[..HEADER_SIZE];
       let base = index * FILE_HEADER_SIZE;
-      header[base..base + NAME_SIZE].copy_from_slice(&name_raw);
+      header[base..base + NAME_SIZE].copy_from_slice(&file.name_raw);
       header[base + 0x8..base + 0xC].copy_from_slice(
         &u32::try_from(*offset)
           .map_err(|_| {
@@ -569,21 +412,22 @@ impl Codec for N3dsExeFs {
       header[hash_slot(index)..hash_slot(index) + HASH_SIZE].copy_from_slice(&sha256(bytes));
 
       image.extend_from_slice(bytes);
-      position = offset + bytes.len() as u64;
     }
 
-    if let Some(trailing) = trailing {
-      image.extend_from_slice(&trailing);
+    let alignment = usize::try_from(FILE_ALIGN)?;
+    if pristine.len().is_multiple_of(alignment) {
+      // Only all-zero slack may be consumed. Keep opaque trailers intact.
+      if trailing.iter().any(|&byte| byte != 0) {
+        image.extend_from_slice(trailing);
+      }
+      image.resize(
+        pristine.len().max(image.len().next_multiple_of(alignment)),
+        0,
+      );
+    } else {
+      image.extend_from_slice(trailing);
     }
-    image.extend(std::iter::repeat_n(
-      0,
-      usize::try_from(metadata.trailing_zeros)?,
-    ));
-
-    let mut result = Vec::with_capacity(HEADER_SIZE + image.len());
-    result.extend_from_slice(&header);
-    result.extend_from_slice(&image);
-    Ok(result)
+    Ok(image)
   }
 }
 

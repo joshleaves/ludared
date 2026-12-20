@@ -28,11 +28,6 @@ impl CodecE2E for CfaE2E {
       args: None,
       expected_artifacts: vec![
         ExpectedArtifact {
-          name: "NCCH.json",
-          size: 2209,
-          sha256: "6d934de2fc750b95c3d52acf24a32935bc27dac846fd94b6542d9861b1cc81cf",
-        },
-        ExpectedArtifact {
           name: "exefs.bin",
           size: 2048,
           sha256: "c2969b5ee654cadd9b3e65f607fb27dbcefa676572b500d3a480e2ecc63546ab",
@@ -51,6 +46,7 @@ impl CodecE2E for CfaE2E {
     std::iter::once(EncodeGoldenFixture {
       name: "synthetic CFA",
       artifacts,
+      pristine: source_for(SOURCE),
       args: None,
       expected_sha256: "bf45986b1caf2a517e402537b5b7edb185408086263ada668619457ae309e0ef",
     })

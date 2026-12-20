@@ -2,9 +2,9 @@
 //!
 //! A BCFNT file is a small archive: a header followed by FINF (font info),
 //! TGLP (glyph texture), CWDH (character widths) and CMAP (character mapping)
-//! sections. Decode exposes the readable sections as JSON and each texture
-//! sheet as one artifact: an editable PNG where the format allows it, or the
-//! native bytes otherwise.
+//! sections. Decode exposes each texture sheet as one artifact: an editable
+//! PNG where the format allows it, or the native bytes otherwise. Rebuild
+//! reads the font structure and width/mapping tables from the pristine.
 
 pub(crate) mod metadata;
 mod texture;
@@ -18,8 +18,7 @@ use crate::codecs::{Codec, CodecHandlingConfidence, CodecKind, DecodedArtifact, 
 use log::trace;
 use metadata::{
   BcfntMetadata, ByteOrder, CmapEntry, CmapMetadata, CmapSection, CwdhEntry, CwdhMetadata,
-  CwdhSection, FontInfo, FontMagic, TextureFormat, TextureInfo, decode_hex, encode_hex,
-  texture_artifact, texture_name,
+  CwdhSection, FontInfo, FontMagic, TextureFormat, TextureInfo, texture_artifact, texture_name,
 };
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashSet};
@@ -29,7 +28,7 @@ const CODEC_ID: &str = "std/nintendo/font/bcfnt";
 const CODEC_NAME: &str = "Nintendo 3DS BCFNT font";
 const CODEC_DESC: &str = r#"Supports RGBA8, RGB8, RGBA5551, RGB565, RGBA4, LA8, HILO8 (raw only), L8, A8, LA4, L4, A4, ETC1 and ETC1A4 textures.
 
-Warning: Bit-exact reconstruction is not guaranteed for ETC1/ETC1A4 textures due to lossy recompression."#;
+Unchanged ETC1/ETC1A4 sheets keep their original bytes. Editing them uses lossy compression."#;
 
 const HEADER_SIZE: usize = 0x14;
 const FINF_SIZE: usize = 0x20;
@@ -52,52 +51,20 @@ pub(crate) struct N3dsBcfntCodecArgs {}
 
 impl LudaredCodecArgs for N3dsBcfntCodecArgs {}
 
-impl Codec for N3dsBcfnt {
-  fn id(&self) -> &str {
-    CODEC_ID
-  }
+struct Font<'a> {
+  metadata: BcfntMetadata,
+  cwdh: CwdhMetadata,
+  cmap: CmapMetadata,
+  original_sheets: &'a [u8],
+  sheet_count: usize,
+}
 
-  fn name(&self) -> &str {
-    CODEC_NAME
-  }
-
-  fn description(&self) -> &str {
-    CODEC_DESC
-  }
-
-  fn kind(&self) -> CodecKind {
-    CodecKind::Rebuild
-  }
-
-  fn can_handle(&self, data: &[u8]) -> Result<CodecHandlingConfidence, CodecError> {
-    if data.len() > MAX_FILE_SIZE {
-      return Ok(CodecHandlingConfidence::No);
-    }
-
-    let Ok(header) = Header::parse(data) else {
-      return Ok(CodecHandlingConfidence::No);
-    };
-    let Ok(finf) = Finf::parse(data, &header) else {
-      return Ok(CodecHandlingConfidence::Possible);
-    };
-    let Ok((start, section_size)) = tglp_extent(data, &header, &finf) else {
-      return Ok(CodecHandlingConfidence::Possible);
-    };
-
-    Ok(if validate_complete(data, &header, &finf).is_ok() {
-      CodecHandlingConfidence::Certain
-    } else if start >= TGLP_OFFSET && section_size >= TGLP_SIZE {
-      CodecHandlingConfidence::Likely
-    } else {
-      CodecHandlingConfidence::Possible
-    })
-  }
-
-  fn decode_name(&self, _: Option<&str>) -> Result<String, CodecError> {
-    Ok("bcfnt".to_owned())
-  }
-
-  fn decode(&self, data: &[u8], args: Option<&str>) -> Result<Vec<DecodedArtifact>, CodecError> {
+impl N3dsBcfnt {
+  fn parse<'a>(
+    data: &'a [u8],
+    args: Option<&str>,
+    mut outputs: Option<&mut Vec<DecodedArtifact>>,
+  ) -> Result<Font<'a>, CodecError> {
     trace!("Decoding Nintendo 3DS BCFNT font");
     let _args = N3dsBcfntCodecArgs::from_args(args)?;
 
@@ -105,7 +72,7 @@ impl Codec for N3dsBcfnt {
 
     let header = Header::parse(data)?;
     let finf = Finf::parse(data, &header)?;
-    let tglp = Tglp::parse(data, &header, &finf, true)?;
+    let tglp = Tglp::parse(data, &header, &finf, outputs.is_some())?;
     let (cwdh, cwdh_end) = parse_cwdh_chain(data, header.order, finf.cwdh_offset, tglp.end)?;
     let (cmap, cmap_end) = parse_cmap_chain(data, header.order, finf.cmap_offset, tglp.end)?;
 
@@ -129,62 +96,50 @@ impl Codec for N3dsBcfnt {
       version: header.version,
       font: finf.font,
       texture,
-      tglp_gap: Some(encode_hex(&tglp.gap)),
-      tglp_trailing: Some(encode_hex(&tglp.trailing)),
-      file_trailer: Some(encode_hex(data.get(file_end..).ok_or_else(|| {
-        CodecError::Message("BCFNT file trailer offset is invalid".to_owned())
-      })?)),
+      tglp_gap: tglp.gap,
+      tglp_trailing: tglp.trailing,
+      file_trailer: data[file_end..].to_vec(),
     };
-
-    let mut artifacts = Vec::with_capacity(
-      3usize
-        .checked_add(tglp.sheets.len())
-        .ok_or_else(|| CodecError::Message("BCFNT artifact count overflows".to_owned()))?,
-    );
-
-    artifacts.push(DecodedArtifact {
-      name: metadata::METADATA_NAME.to_owned(),
-      data: metadata.to_json()?,
-    });
-    artifacts.push(DecodedArtifact {
-      name: metadata::CWDH_NAME.to_owned(),
-      data: cwdh.to_json()?,
-    });
-    artifacts.push(DecodedArtifact {
-      name: metadata::CMAP_NAME.to_owned(),
-      data: cmap.to_json()?,
-    });
 
     let png = metadata
       .texture
       .format
       .has_png_artifact(metadata.texture.width, metadata.texture.height);
     for (index, sheet) in tglp.sheets.into_iter().enumerate() {
-      artifacts.push(DecodedArtifact {
-        name: texture_name(index, png),
-        data: sheet,
-      });
+      if let Some(artifacts) = outputs.as_mut() {
+        artifacts.push(DecodedArtifact {
+          name: texture_name(index, png),
+          data: sheet,
+        });
+      }
     }
 
-    Ok(artifacts)
+    Ok(Font {
+      metadata,
+      cwdh,
+      cmap,
+      original_sheets: &data[tglp.sheet_range],
+      sheet_count: tglp.sheet_count,
+    })
   }
 
-  fn encode(
-    &self,
-    _: Vec<u8>,
-    artifacts: &[DecodedArtifact],
-    args: Option<&str>,
-  ) -> Result<Vec<u8>, CodecError> {
-    trace!("Encoding Nintendo 3DS BCFNT font");
-    let _args = N3dsBcfntCodecArgs::from_args(args)?;
-
-    let sorted = sort_artifacts(artifacts)?;
-    let metadata = BcfntMetadata::from_json(sorted.metadata)?;
-    let cwdh = CwdhMetadata::from_json(sorted.cwdh)?;
-    let cmap = CmapMetadata::from_json(sorted.cmap)?;
+  fn rebuild(font: Font<'_>, artifacts: &[DecodedArtifact]) -> Result<Vec<u8>, CodecError> {
+    let Font {
+      metadata,
+      cwdh,
+      cmap,
+      original_sheets,
+      sheet_count,
+    } = font;
+    let textures = sort_artifacts(artifacts)?;
+    if artifacts.len() != sheet_count {
+      return Err(CodecError::Message(
+        "BCFNT textures must match the pristine sheets".to_owned(),
+      ));
+    }
 
     let texture = &metadata.texture;
-    let sheet_count = sorted.textures.len();
+
     let sheet_size = if sheet_count == 0 {
       0
     } else {
@@ -197,17 +152,10 @@ impl Codec for N3dsBcfnt {
       .ok_or_else(|| {
         CodecError::Message("BCFNT texture sheets exceed the 256 MiB safety limit".to_owned())
       })?;
-    let sheets = build_sheets(texture, metadata.byte_order, &sorted.textures)?;
-    let tglp_gap = decode_hex("TGLP gap", metadata.tglp_gap.as_deref().unwrap_or(""))?;
-    let tglp_trailing = decode_hex(
-      "TGLP trailing bytes",
-      metadata.tglp_trailing.as_deref().unwrap_or(""),
-    )?;
-    let file_trailer = decode_hex(
-      "file trailer",
-      metadata.file_trailer.as_deref().unwrap_or(""),
-    )?;
-
+    let sheets = build_sheets(texture, metadata.byte_order, &textures, original_sheets)?;
+    let tglp_gap = &metadata.tglp_gap;
+    let tglp_trailing = &metadata.tglp_trailing;
+    let file_trailer = &metadata.file_trailer;
     let header_end = tglp_data_offset()?;
     let data_offset = header_end
       .checked_add(tglp_gap.len())
@@ -292,11 +240,11 @@ impl Codec for N3dsBcfnt {
     }
 
     out.resize(header_end, 0);
-    out.extend_from_slice(&tglp_gap);
+    out.extend_from_slice(tglp_gap);
     for sheet in sheets {
       out.extend_from_slice(&sheet);
     }
-    out.extend_from_slice(&tglp_trailing);
+    out.extend_from_slice(tglp_trailing);
 
     for (_, _, bytes) in cwdh_bytes {
       out.extend_from_slice(&bytes.bytes);
@@ -305,7 +253,7 @@ impl Codec for N3dsBcfnt {
       out.extend_from_slice(&bytes.bytes);
     }
 
-    out.extend_from_slice(&file_trailer);
+    out.extend_from_slice(file_trailer);
 
     if out.len() > MAX_FILE_SIZE {
       return Err(CodecError::Message(format!(
@@ -322,6 +270,67 @@ impl Codec for N3dsBcfnt {
     }
 
     Ok(out)
+  }
+}
+
+impl Codec for N3dsBcfnt {
+  fn id(&self) -> &str {
+    CODEC_ID
+  }
+
+  fn name(&self) -> &str {
+    CODEC_NAME
+  }
+
+  fn description(&self) -> &str {
+    CODEC_DESC
+  }
+
+  fn kind(&self) -> CodecKind {
+    CodecKind::Rebuild
+  }
+
+  fn can_handle(&self, data: &[u8]) -> Result<CodecHandlingConfidence, CodecError> {
+    if data.len() > MAX_FILE_SIZE {
+      return Ok(CodecHandlingConfidence::No);
+    }
+
+    let Ok(header) = Header::parse(data) else {
+      return Ok(CodecHandlingConfidence::No);
+    };
+    let Ok(finf) = Finf::parse(data, &header) else {
+      return Ok(CodecHandlingConfidence::Possible);
+    };
+    let Ok((start, section_size)) = tglp_extent(data, &header, &finf) else {
+      return Ok(CodecHandlingConfidence::Possible);
+    };
+
+    Ok(if validate_complete(data, &header, &finf).is_ok() {
+      CodecHandlingConfidence::Certain
+    } else if start >= TGLP_OFFSET && section_size >= TGLP_SIZE {
+      CodecHandlingConfidence::Likely
+    } else {
+      CodecHandlingConfidence::Possible
+    })
+  }
+
+  fn decode_name(&self, _: Option<&str>) -> Result<String, CodecError> {
+    Ok("bcfnt".to_owned())
+  }
+
+  fn decode(&self, data: &[u8], args: Option<&str>) -> Result<Vec<DecodedArtifact>, CodecError> {
+    let mut files = Vec::new();
+    Self::parse(data, args, Some(&mut files))?;
+    Ok(files)
+  }
+
+  fn encode(
+    &self,
+    pristine: Vec<u8>,
+    artifacts: &[DecodedArtifact],
+    args: Option<&str>,
+  ) -> Result<Vec<u8>, CodecError> {
+    Self::rebuild(Self::parse(&pristine, args, None)?, artifacts)
   }
 }
 
@@ -510,7 +519,9 @@ struct Tglp {
   end: usize,
   gap: Vec<u8>,
   trailing: Vec<u8>,
+  sheet_range: std::ops::Range<usize>,
   /// One artifact per sheet: either a PNG or the native bytes.
+  sheet_count: usize,
   sheets: Vec<Vec<u8>>,
 }
 
@@ -596,11 +607,7 @@ impl Tglp {
     let gap = data
       .get(start + TGLP_SIZE..sheet_data_offset)
       .ok_or_else(|| CodecError::Message("BCFNT TGLP padding is truncated".to_owned()))?;
-    let gap = if decode_sheets {
-      gap.to_vec()
-    } else {
-      Vec::new()
-    };
+    let gap = { gap.to_vec() };
 
     let png = format.has_png_artifact(width, height);
     let mut sheets = if decode_sheets {
@@ -633,11 +640,7 @@ impl Tglp {
     let trailing = data
       .get(sheets_end..end)
       .ok_or_else(|| CodecError::Message("BCFNT TGLP trailing bytes are truncated".to_owned()))?;
-    let trailing = if decode_sheets {
-      trailing.to_vec()
-    } else {
-      Vec::new()
-    };
+    let trailing = { trailing.to_vec() };
 
     Ok(Self {
       cell_width: read_u8(section, 0x08)?,
@@ -652,6 +655,8 @@ impl Tglp {
       end,
       gap,
       trailing,
+      sheet_count: usize::from(sheet_count),
+      sheet_range: sheet_data_offset..sheets_end,
       sheets,
     })
   }
@@ -821,7 +826,7 @@ fn parse_cwdh_chain(
       start: begin_index,
       end: end_index,
       entries,
-      padding: encode_hex(padding),
+      padding: padding.to_vec(),
     });
 
     previous_end = end;
@@ -900,7 +905,7 @@ fn parse_cmap_chain(
             end: end_code,
             unknown,
             index_offset,
-            padding: String::new(),
+            padding: Vec::new(),
           },
           2usize,
         )
@@ -934,7 +939,7 @@ fn parse_cmap_chain(
             end: end_code,
             unknown,
             index_table,
-            padding: String::new(),
+            padding: Vec::new(),
           },
           bytes,
         )
@@ -967,7 +972,7 @@ fn parse_cmap_chain(
             end: end_code,
             unknown,
             entries,
-            padding: String::new(),
+            padding: Vec::new(),
           },
           bytes,
         )
@@ -982,7 +987,7 @@ fn parse_cmap_chain(
     let padding = payload
       .get(consumed..)
       .ok_or_else(|| CodecError::Message("BCFNT CMAP padding is truncated".to_owned()))?;
-    let section = with_cmap_padding(section, encode_hex(padding));
+    let section = with_cmap_padding(section, padding.to_vec());
 
     sections.push(section);
     previous_end = end;
@@ -993,7 +998,7 @@ fn parse_cmap_chain(
   Ok((CmapMetadata { sections }, previous_end))
 }
 
-fn with_cmap_padding(section: CmapSection, padding: String) -> CmapSection {
+fn with_cmap_padding(section: CmapSection, padding: Vec<u8>) -> CmapSection {
   match section {
     CmapSection::Direct {
       start,
@@ -1041,71 +1046,36 @@ enum TextureArtifact<'a> {
   Raw(&'a [u8]),
 }
 
-struct SortedArtifacts<'a> {
-  metadata: &'a [u8],
-  cwdh: &'a [u8],
-  cmap: &'a [u8],
-  textures: BTreeMap<usize, TextureArtifact<'a>>,
-}
-
-fn sort_artifacts(artifacts: &[DecodedArtifact]) -> Result<SortedArtifacts<'_>, CodecError> {
-  let mut metadata = None;
-  let mut cwdh = None;
-  let mut cmap = None;
+fn sort_artifacts(
+  artifacts: &[DecodedArtifact],
+) -> Result<BTreeMap<usize, TextureArtifact<'_>>, CodecError> {
   let mut textures = BTreeMap::new();
 
   for artifact in artifacts {
     let bytes = artifact.data.as_slice();
-    match artifact.name.as_str() {
-      metadata::METADATA_NAME => {
-        if metadata.replace(bytes).is_some() {
-          return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
-        }
-      }
-      metadata::CWDH_NAME => {
-        if cwdh.replace(bytes).is_some() {
-          return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
-        }
-      }
-      metadata::CMAP_NAME => {
-        if cmap.replace(bytes).is_some() {
-          return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
-        }
-      }
-      name => {
-        let Some((index, png)) = texture_artifact(name) else {
-          return Err(CodecError::Message(format!("Unexpected artifact: {name}")));
-        };
+    let name = artifact.name.as_str();
+    let Some((index, png)) = texture_artifact(name) else {
+      return Err(CodecError::Message(format!("Unexpected artifact: {name}")));
+    };
 
-        let texture = if png {
-          TextureArtifact::Png(bytes)
-        } else {
-          TextureArtifact::Raw(bytes)
-        };
+    let texture = if png {
+      TextureArtifact::Png(bytes)
+    } else {
+      TextureArtifact::Raw(bytes)
+    };
 
-        if textures.insert(index, texture).is_some() {
-          return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
-        }
-      }
+    if textures.insert(index, texture).is_some() {
+      return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
     }
   }
-
-  Ok(SortedArtifacts {
-    metadata: metadata.ok_or_else(|| {
-      CodecError::Message(format!("Expected a {} artifact", metadata::METADATA_NAME))
-    })?,
-    cwdh: cwdh
-      .ok_or_else(|| CodecError::Message(format!("Expected a {} artifact", metadata::CWDH_NAME)))?,
-    cmap: cmap
-      .ok_or_else(|| CodecError::Message(format!("Expected a {} artifact", metadata::CMAP_NAME)))?,
-    textures,
-  })
+  Ok(textures)
 }
 
 fn build_sheets(
   texture: &TextureInfo,
   order: ByteOrder,
   textures: &BTreeMap<usize, TextureArtifact<'_>>,
+  original_sheets: &[u8],
 ) -> Result<Vec<Vec<u8>>, CodecError> {
   let mut sheets = Vec::with_capacity(textures.len());
   let png_expected = texture
@@ -1126,6 +1096,24 @@ fn build_sheets(
     let sheet = match (artifact, png_expected) {
       (TextureArtifact::Png(data), true) => {
         let decoded = png_to_sheet(data, texture.width, texture.height)?;
+        // ETC encoding is lossy even for pixels decoded from a valid ETC block.
+        if matches!(texture.format, TextureFormat::Etc1 | TextureFormat::Etc1A4)
+          && let Some(original) =
+            original_sheets.get(index * native_size..(index + 1) * native_size)
+        {
+          let pixels = decode_sheet(
+            original,
+            texture.width,
+            texture.height,
+            texture.format,
+            order,
+          )?
+          .pixels;
+          if pixels == decoded.pixels {
+            sheets.push(original.to_vec());
+            continue;
+          }
+        }
         let encoded = encode_sheet(&decoded, texture.format, order)?;
 
         if encoded.len() != native_size {
@@ -1247,7 +1235,7 @@ fn encode_cwdh(section: &CwdhSection, order: ByteOrder) -> Result<Vec<u8>, Codec
     )));
   }
 
-  let padding = decode_hex("CWDH padding", &section.padding)?;
+  let padding = &section.padding;
   let size = CWDH_SIZE
     .checked_add(
       count
@@ -1272,13 +1260,13 @@ fn encode_cwdh(section: &CwdhSection, order: ByteOrder) -> Result<Vec<u8>, Codec
     out.push(entry.char_width);
   }
 
-  out.extend_from_slice(&padding);
+  out.extend_from_slice(padding);
 
   Ok(out)
 }
 
 fn encode_cmap(section: &CmapSection, order: ByteOrder) -> Result<Vec<u8>, CodecError> {
-  let padding = decode_hex("CMAP padding", section.padding())?;
+  let padding = section.padding();
   let mut payload = Vec::new();
 
   match section {
@@ -1361,7 +1349,7 @@ fn encode_cmap(section: &CmapSection, order: ByteOrder) -> Result<Vec<u8>, Codec
   }
   write_u32(&mut out, 0, order);
   out.extend_from_slice(&payload);
-  out.extend_from_slice(&padding);
+  out.extend_from_slice(padding);
 
   Ok(out)
 }

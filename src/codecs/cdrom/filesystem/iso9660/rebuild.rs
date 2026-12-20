@@ -41,6 +41,8 @@ use log::warn;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
 
+use super::IsoFile;
+use super::OpaqueMove;
 use super::Placement;
 use super::metadata::BLOCK_SIZE;
 use super::metadata::Directory;
@@ -52,7 +54,6 @@ use super::volume;
 use super::volume::DESCRIPTOR_SECTOR;
 use super::volume::PRIMARY_FIELDS;
 use super::volume::SYSTEM_AREA_SIZE;
-use crate::codecs::DecodedArtifact;
 use crate::codecs::errors::CodecError;
 
 /// The width of a Level 1 file name, and of a directory name.
@@ -65,11 +66,20 @@ const LEVEL1_EXTENSION: usize = 3;
 ///
 /// `placement` decides how a file that no longer fits the blocks it had is given
 /// room; see [`Placement`].
+#[cfg(test)]
 pub(crate) fn build(
   metadata: &IsoMetadata,
-  files: &[&DecodedArtifact],
+  files: &[IsoFile<'_>],
   placement: Placement,
 ) -> Result<Vec<u8>, CodecError> {
+  Ok(build_with_opaque_moves(metadata, files, placement)?.0)
+}
+
+pub(crate) fn build_with_opaque_moves(
+  metadata: &IsoMetadata,
+  files: &[IsoFile<'_>],
+  placement: Placement,
+) -> Result<(Vec<u8>, Vec<OpaqueMove>), CodecError> {
   let mut building = Building::new(&metadata.layout, placement)?;
 
   building.check_tree()?;
@@ -82,7 +92,18 @@ pub(crate) fn build(
   building.shift()?;
   building.translate()?;
 
-  building.render(metadata, files)
+  let opaque_moves = metadata
+    .layout
+    .opaque
+    .iter()
+    .zip(&building.layout.opaque)
+    .map(|(old, new)| OpaqueMove {
+      old: old.offset,
+      new: new.offset,
+      length: old.data.len(),
+    })
+    .collect();
+  Ok((building.render(metadata, files)?, opaque_moves))
 }
 
 /// One run of bytes a layout allocates, as [`Building::shift`] sees it.
@@ -788,7 +809,7 @@ impl Building {
   }
 
   /// Puts one artifact's contents into the image.
-  fn place(&mut self, artifact: &DecodedArtifact) -> Result<(), CodecError> {
+  fn place(&mut self, artifact: &IsoFile<'_>) -> Result<(), CodecError> {
     let length = artifact.data.len();
 
     if length > u32::MAX as usize {
@@ -798,7 +819,7 @@ impl Building {
       )));
     }
 
-    let Some((directory, index)) = self.find(&artifact.name) else {
+    let Some((directory, index)) = self.find(artifact.name) else {
       return self.add(artifact);
     };
 
@@ -834,7 +855,7 @@ impl Building {
     let blocks = blocks_for(length);
     let was = blocks_for(recorded);
 
-    self.check_resized(&artifact.name)?;
+    self.check_resized(artifact.name)?;
 
     let placed = if blocks <= was {
       // It still fits the blocks it had, so nothing else has to move. A file that
@@ -873,9 +894,9 @@ impl Building {
         artifact.name
       )));
     } else {
-      let placed = self.allocate(blocks, &artifact.name)?;
+      let placed = self.allocate(blocks, artifact.name)?;
 
-      self.check_moved(&artifact.name, has_system_use)?;
+      self.check_moved(artifact.name, has_system_use)?;
       self.space.free_range(extent, extent + was);
 
       warn!(
@@ -901,8 +922,8 @@ impl Building {
   }
 
   /// Adds a file the image does not hold yet.
-  fn add(&mut self, artifact: &DecodedArtifact) -> Result<(), CodecError> {
-    let (parent, leaf) = split_path(&artifact.name);
+  fn add(&mut self, artifact: &IsoFile<'_>) -> Result<(), CodecError> {
+    let (parent, leaf) = split_path(artifact.name);
 
     let Some(directory) = self
       .layout
@@ -935,10 +956,10 @@ impl Building {
       )));
     }
 
-    self.refuse_tree_change(&artifact.name)?;
+    self.refuse_tree_change(artifact.name)?;
 
     let length = u32::try_from(artifact.data.len())?;
-    let extent = self.allocate(blocks_for(artifact.data.len()), &artifact.name)?;
+    let extent = self.allocate(blocks_for(artifact.data.len()), artifact.name)?;
 
     let (date, sequence) = {
       let own = self.layout.directories[directory].own_record();
@@ -965,7 +986,7 @@ impl Building {
       pad: Hex::default(),
     };
 
-    self.append(directory, record, &artifact.name)
+    self.append(directory, record, artifact.name)
   }
 
   /// Appends a record to a directory, growing the directory if it has to.
@@ -1212,8 +1233,8 @@ impl Building {
   }
 
   /// Checks that every file the image holds is carried by an artifact.
-  fn check_carried(&self, files: &[&DecodedArtifact]) -> Result<(), CodecError> {
-    let names: BTreeSet<&str> = files.iter().map(|file| file.name.as_str()).collect();
+  fn check_carried(&self, files: &[IsoFile<'_>]) -> Result<(), CodecError> {
+    let names: BTreeSet<&str> = files.iter().map(|file| file.name).collect();
 
     for directory in &self.layout.directories {
       for record in directory.records.iter().filter(|record| record.is_file()) {
@@ -1235,11 +1256,7 @@ impl Building {
   }
 
   /// Writes the image.
-  fn render(
-    &self,
-    metadata: &IsoMetadata,
-    files: &[&DecodedArtifact],
-  ) -> Result<Vec<u8>, CodecError> {
+  fn render(&self, metadata: &IsoMetadata, files: &[IsoFile<'_>]) -> Result<Vec<u8>, CodecError> {
     // The rebuilt image's length comes from the metadata the rebuild starts
     // from and the files it is given, so it is computed and reserved the same
     // way as the rest of the image's dimensions: checked, fallible, and never
@@ -1354,7 +1371,7 @@ impl Building {
 
     let held: HashMap<&str, &[u8]> = files
       .iter()
-      .map(|file| (file.name.as_str(), file.data.as_slice()))
+      .map(|file| (file.name, file.data.as_ref()))
       .collect();
 
     for directory in &self.layout.directories {

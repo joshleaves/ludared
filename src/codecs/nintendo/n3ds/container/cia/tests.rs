@@ -20,7 +20,7 @@ fn build_tmd(contents: &[(u32, u16, &[u8])]) -> Vec<u8> {
     let base = SIG_SIZE + TMD_CHUNK_RECORDS_OFFSET + index * TMD_CHUNK_RECORD_SIZE;
     tmd[base..base + 4].copy_from_slice(&id.to_be_bytes());
     tmd[base + 4..base + 6].copy_from_slice(&content_index.to_be_bytes());
-    tmd[base + 6..base + 8].copy_from_slice(&1u16.to_be_bytes());
+    tmd[base + 6..base + 8].copy_from_slice(&0u16.to_be_bytes());
     tmd[base + 8..base + 0x10].copy_from_slice(&(data.len() as u64).to_be_bytes());
     let digest = sha256(data);
     tmd[base + 0x10..base + 0x30].copy_from_slice(&digest);
@@ -122,7 +122,9 @@ fn decode(image: &[u8]) -> Vec<DecodedArtifact> {
 }
 
 fn round_trip(image: &[u8]) -> Vec<u8> {
-  N3dsCia.encode(Vec::new(), &decode(image), None).unwrap()
+  N3dsCia
+    .encode(image.to_vec(), &decode(image), None)
+    .unwrap()
 }
 
 #[test]
@@ -202,17 +204,8 @@ fn decodes_sections_and_contents() {
   let image = builder().build();
   let artifacts = decode(&image);
   let names: Vec<&str> = artifacts.iter().map(|a| a.name.as_str()).collect();
-  assert_eq!(
-    names,
-    [
-      METADATA_NAME,
-      CERTCHAIN_NAME,
-      TICKET_NAME,
-      TMD_NAME,
-      "content0.bin"
-    ]
-  );
-  assert_eq!(artifacts[4].data, content_bytes(1, 0x1234));
+  assert_eq!(names, ["content0.bin"]);
+  assert_eq!(artifacts[0].data, content_bytes(1, 0x1234));
 }
 
 #[test]
@@ -229,44 +222,34 @@ fn round_trips_content_region_with_no_active_contents() {
 }
 
 #[test]
-fn refuses_resized_contents_without_a_new_tmd() {
-  let image = builder().build();
-  let mut artifacts = decode(&image);
-  let content = artifacts
-    .iter_mut()
-    .find(|a| a.name == "content0.bin")
-    .unwrap();
-  content.data.truncate(0x1000);
-  let err = N3dsCia
-    .encode(Vec::new(), &artifacts, None)
-    .map(|_| ())
-    .expect_err("a resized content must fail while the TMD still records the old size")
-    .to_string();
-  assert!(err.contains("TMD"), "{err}");
+fn resizes_contents_and_updates_tmd() {
+  for length in [0x1000, 0x1400] {
+    let image = builder().build();
+    let mut artifacts = decode(&image);
+    artifacts[0].data.resize(length, 0x5a);
+    let rebuilt = N3dsCia.encode(image, &artifacts, None).unwrap();
+    assert_eq!(decode(&rebuilt)[0].data, artifacts[0].data);
+    let tmd = &rebuilt[N3dsCia::layout(&rebuilt, None).unwrap().tmd];
+    assert_eq!(parse_tmd_contents(tmd).unwrap()[0].size, length as u64);
+  }
 }
 
 #[test]
-fn refuses_a_metadata_tmd_mismatch() {
-  let image = builder().build();
-  let mut artifacts = decode(&image);
-  let mut metadata = CiaMetadata::from_json(&artifacts[0].data).unwrap();
-  metadata.contents[0].size = 0x9999;
-  artifacts[0].data = metadata.to_json().unwrap();
-  let err = N3dsCia
-    .encode(Vec::new(), &artifacts, None)
-    .map(|_| ())
-    .expect_err("a CIA.json that disagrees with tmd.bin must fail")
-    .to_string();
-  assert!(err.contains("does not match"), "{err}");
+fn refuses_a_tmd_content_outside_the_pristine_region() {
+  let mut image = builder().build();
+  let files = decode(&image);
+  let offset =
+    N3dsCia::layout(&image, None).unwrap().tmd.start + SIG_SIZE + TMD_CHUNK_RECORDS_OFFSET + 8;
+  image[offset..offset + 8].copy_from_slice(&u64::MAX.to_be_bytes());
+  assert!(N3dsCia.encode(image, &files, None).is_err());
 }
 
 #[test]
-fn explicit_hash_refresh_updates_tmd_tree_but_not_signature() {
-  const REFRESH_HASHES: &str = r#"{"update_content_hashes":true}"#;
+fn content_edit_updates_tmd_tree_but_not_signature() {
   let image = builder().build();
   assert_eq!(
     N3dsCia
-      .encode(Vec::new(), &decode(&image), Some(REFRESH_HASHES))
+      .encode(image.clone(), &decode(&image), None)
       .unwrap(),
     image
   );
@@ -277,20 +260,9 @@ fn explicit_hash_refresh_updates_tmd_tree_but_not_signature() {
     .unwrap();
   content.data[0x61] ^= 1;
 
-  assert!(N3dsCia.encode(Vec::new(), &artifacts, None).is_err());
-  let rebuilt = N3dsCia
-    .encode(Vec::new(), &artifacts, Some(REFRESH_HASHES))
-    .unwrap();
-  let rebuilt_artifacts = decode(&rebuilt);
-  let rebuilt_content = rebuilt_artifacts
-    .iter()
-    .find(|artifact| artifact.name == "content0.bin")
-    .unwrap();
-  let rebuilt_tmd = &rebuilt_artifacts
-    .iter()
-    .find(|artifact| artifact.name == TMD_NAME)
-    .unwrap()
-    .data;
+  let rebuilt = N3dsCia.encode(image.clone(), &artifacts, None).unwrap();
+  let rebuilt_content = &decode(&rebuilt)[0];
+  let rebuilt_tmd = &rebuilt[N3dsCia::layout(&rebuilt, None).unwrap().tmd];
   let record = parse_tmd_contents(rebuilt_tmd).unwrap().remove(0);
   assert_eq!(record.hash, hex::encode(sha256(&rebuilt_content.data)));
 
@@ -308,9 +280,44 @@ fn explicit_hash_refresh_updates_tmd_tree_but_not_signature() {
     &sha256(&rebuilt_tmd[info_start..info_end])
   );
 
-  let original_tmd = decode(&image)
-    .into_iter()
-    .find(|artifact| artifact.name == TMD_NAME)
-    .unwrap();
-  assert_eq!(&rebuilt_tmd[..SIG_SIZE], &original_tmd.data[..SIG_SIZE]);
+  let original_tmd = &image[N3dsCia::layout(&image, None).unwrap().tmd];
+  assert_eq!(&rebuilt_tmd[..SIG_SIZE], &original_tmd[..SIG_SIZE]);
+}
+
+#[test]
+fn preserves_encrypted_content_hash_and_refuses_ciphertext_edits() {
+  let mut package = builder();
+  package.contents.push((8, 12, content_bytes(2, 0x100)));
+  let mut image = package.build();
+  let (sections, _) = section_layout(&parse_header(&image).unwrap(), image.len()).unwrap();
+  let (_, offset, _) = sections.iter().find(|s| s.0 == TMD_NAME).unwrap();
+  let record = *offset as usize + SIG_SIZE + TMD_CHUNK_RECORDS_OFFSET + TMD_CHUNK_RECORD_SIZE;
+  image[record + 6..record + 8].copy_from_slice(&1u16.to_be_bytes());
+  // The TMD hashes plaintext, while the artifact holds ciphertext.
+  let digest = sha256(&[0x42; 0x100]);
+  image[record + 16..record + 48].copy_from_slice(&digest);
+  let mut files = decode(&image);
+  files[0].data.push(0x55);
+  let rebuilt = N3dsCia.encode(image.clone(), &files, None).unwrap();
+  assert_eq!(rebuilt[record + 16..record + 48], digest);
+  assert_eq!(decode(&rebuilt)[1].data, files[1].data);
+  files[1].data[0] ^= 1;
+  let error = N3dsCia.encode(image, &files, None).unwrap_err();
+  assert!(error.to_string().contains("encrypted"), "{error}");
+}
+
+#[test]
+fn preserves_header_and_tmd_padding_after_a_content_edit() {
+  let mut image = builder().build();
+  image[HEADER_MIN_SIZE..0x2040].fill(0xa5);
+  let (sections, _) = section_layout(&parse_header(&image).unwrap(), image.len()).unwrap();
+  let (_, offset, size) = sections.iter().find(|s| s.0 == TMD_NAME).unwrap();
+  let tmd_end = (offset + size) as usize;
+  image[tmd_end] = 0x7d;
+  let mut files = decode(&image);
+  files[0].data[0] ^= 1;
+  let rebuilt = N3dsCia.encode(image, &files, None).unwrap();
+  assert_eq!(rebuilt[HEADER_MIN_SIZE..0x2040], [0xa5; 32]);
+  assert_eq!(rebuilt[tmd_end], 0x7d);
+  assert_eq!(decode(&rebuilt)[0].data, files[0].data);
 }

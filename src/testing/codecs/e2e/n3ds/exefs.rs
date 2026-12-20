@@ -29,11 +29,6 @@ impl CodecE2E for ExefsE2E {
       args: None,
       expected_artifacts: vec![
         ExpectedArtifact {
-          name: "ExeFS.json",
-          size: 235,
-          sha256: "811193345b9cbc996d877b04b8bdd35a8bd33a2d03ac2d5a59f9b4e0cecfc8bb",
-        },
-        ExpectedArtifact {
           name: "icon",
           size: 128,
           sha256: "e566cf579ecfa62245d442106a666fe2a32490572bcfaeaa57b935488be00f7b",
@@ -52,6 +47,7 @@ impl CodecE2E for ExefsE2E {
     std::iter::once(EncodeGoldenFixture {
       name: "synthetic ExeFS",
       artifacts,
+      pristine: source_for(SOURCE),
       args: None,
       expected_sha256: SOURCE_SHA256,
     })

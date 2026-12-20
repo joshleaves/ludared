@@ -55,11 +55,11 @@ impl Codec for N3dsCxi {
   }
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
     NcchCodecArgs::from_args(args)?;
-    NcchEngine::encode(artifacts, Some(NcchVariant::Cxi))
+    NcchEngine::encode(&pristine, artifacts, Some(NcchVariant::Cxi))
   }
 }

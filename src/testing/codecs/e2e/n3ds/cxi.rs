@@ -28,11 +28,6 @@ impl CodecE2E for CxiE2E {
       args: None,
       expected_artifacts: vec![
         ExpectedArtifact {
-          name: "NCCH.json",
-          size: 2812,
-          sha256: "c67f474c680591e8795765c1378f971eddfa6c93a9a83ef25fbad807a67992a1",
-        },
-        ExpectedArtifact {
           name: "exheader.bin",
           size: 1024,
           sha256: "5f70bf18a086007016e948b04aed3b82103a36bea41755b6cddfaf10ace3c6ef",
@@ -71,6 +66,7 @@ impl CodecE2E for CxiE2E {
     std::iter::once(EncodeGoldenFixture {
       name: "synthetic CXI",
       artifacts,
+      pristine: source_for(SOURCE),
       args: None,
       expected_sha256: "f951ce656922f5f3fd9f4f8f6d53e54621af54c8da39ee18eb4fb7d42156b077",
     })

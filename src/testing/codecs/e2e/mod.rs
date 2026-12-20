@@ -2,11 +2,11 @@
 //!
 //! This module defines the three property categories:
 //!
-//! - `bit_exact`: `encode(&[], &decode(input), args) == input` (for Rebuild
-//!   codecs; for Patch codecs, the original input is passed as-is).
+//! - `bit_exact`: `encode(input, &decode(input), args) == input` (for both
+//!   Rebuild and Patch codecs; the latter modifies it in place).
 //! - `decode_golden`: `decode(input, args)` produces the recorded artifacts,
 //!   identified by name, size and SHA-256.
-//! - `encode_golden`: `encode(artifacts, args)` produces the recorded bytes,
+//! - `encode_golden`: `encode(pristine, artifacts, args)` produces the recorded bytes,
 //!   pinned to an expected SHA-256.
 //!
 //! A `CodecE2E` implementation declares a `CODEC` and the fixtures for the
@@ -15,7 +15,6 @@
 //! property that declares fixtures but provides none.
 
 use crate::codecs::Codec;
-use crate::codecs::CodecKind;
 use crate::codecs::DecodedArtifact;
 use crate::hash::sha256_bytes as sha256_hex;
 
@@ -41,6 +40,7 @@ pub(crate) struct DecodeGoldenFixture {
 pub(crate) struct EncodeGoldenFixture {
   pub name: &'static str,
   pub artifacts: Vec<DecodedArtifact>,
+  pub pristine: Vec<u8>,
   pub args: Option<&'static str>,
   pub expected_sha256: &'static str,
 }
@@ -78,10 +78,7 @@ fn assert_bit_exact<C: CodecE2E>() {
       .decode(&fixture.input, fixture.args)
       .unwrap_or_else(|err| panic!("{}: decode failed: {err}", fixture.name));
 
-    let original = match codec.kind() {
-      CodecKind::Rebuild => Vec::new(),
-      CodecKind::Patch => fixture.input.clone(),
-    };
+    let original = fixture.input.clone();
     let rebuilt = codec
       .encode(original, &artifacts, fixture.args)
       .unwrap_or_else(|err| panic!("{}: encode failed: {err}", fixture.name));
@@ -158,7 +155,7 @@ fn assert_encode_golden<C: CodecE2E>() {
     fixtures += 1;
 
     let encoded = codec
-      .encode(Vec::new(), &fixture.artifacts, fixture.args)
+      .encode(fixture.pristine, &fixture.artifacts, fixture.args)
       .unwrap_or_else(|err| panic!("{}: encode failed: {err}", fixture.name));
 
     let digest = sha256_hex(&encoded);

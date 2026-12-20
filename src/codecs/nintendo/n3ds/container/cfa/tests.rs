@@ -4,13 +4,8 @@
 )]
 
 use super::*;
-use crate::codecs::nintendo::n3ds::container::ncch::metadata::{
-  METADATA_NAME, NcchMetadata, NcchVariableSectionKind,
-};
 use crate::codecs::nintendo::n3ds::container::ncch::testkit::build;
 use crate::codecs::{Codec, CodecHandlingConfidence, DecodedArtifact};
-
-const EXPLICIT: Option<&str> = Some(r#"{"preserve_padding":true}"#);
 
 fn cfa() -> Vec<u8> {
   build(
@@ -47,17 +42,16 @@ fn round_trips_a_cfa() {
   assert_eq!(
     names,
     [
-      METADATA_NAME,
       "exefs.bin",
       "romfs.bin"
     ]
   );
-  let rebuilt = N3dsCfa.encode(Vec::new(), &artifacts, None).unwrap();
+  let rebuilt = N3dsCfa.encode(image.clone(), &artifacts, None).unwrap();
   assert_eq!(rebuilt, image);
 }
 
 #[test]
-fn preserves_nonuniform_padding_when_requested() {
+fn preserves_nonuniform_padding_from_pristine() {
   let mut image = build(
     0,
     &[
@@ -72,20 +66,12 @@ fn preserves_nonuniform_padding_when_requested() {
     *byte = 0xA7u8.wrapping_sub(index as u8);
   }
 
-  let artifacts = N3dsCfa.decode(&image, EXPLICIT).unwrap();
-  let padding: Vec<_> = artifacts
-    .iter()
-    .filter(|artifact| artifact.name.starts_with("padding"))
-    .map(|artifact| artifact.data.as_slice())
-    .collect();
+  let artifacts = decode(&image);
+  assert_eq!(artifacts.len(), 2);
   assert_eq!(
-    padding,
-    [
-      &image[0x200..0x800],
-      &image[0x1000..0x1400]
-    ]
+    N3dsCfa.encode(image.clone(), &artifacts, None).unwrap(),
+    image
   );
-  assert_eq!(N3dsCfa.encode(Vec::new(), &artifacts, None).unwrap(), image);
 }
 
 #[test]
@@ -99,7 +85,7 @@ fn refreshes_hash_after_modifying_cfa_exefs() {
   exefs.data[0x10] ^= 0xFF;
   let expected_exefs = exefs.data.clone();
 
-  let rebuilt = N3dsCfa.encode(Vec::new(), &artifacts, None).unwrap();
+  let rebuilt = N3dsCfa.encode(image.clone(), &artifacts, None).unwrap();
 
   assert_eq!(
     rebuilt[..0x100],
@@ -124,15 +110,10 @@ fn rebuilds_after_a_romfs_resize() {
     .unwrap();
   romfs.data.truncate(0x600);
 
-  let rebuilt = N3dsCfa.encode(Vec::new(), &artifacts, None).unwrap();
-  let metadata = NcchMetadata::from_json(&decode(&rebuilt)[0].data).unwrap();
-  let romfs = metadata
-    .variable_sections
-    .iter()
-    .find(|section| section.kind == NcchVariableSectionKind::Romfs)
-    .unwrap();
-  assert_eq!(romfs.size_available, 0x600);
-  assert_eq!(rebuilt.len(), image.len());
+  let rebuilt = N3dsCfa.encode(image.clone(), &artifacts, None).unwrap();
+  let decoded = decode(&rebuilt);
+  assert_eq!(decoded[1].data.len(), 0x600);
+  assert!(rebuilt.len() < image.len());
 }
 
 #[test]

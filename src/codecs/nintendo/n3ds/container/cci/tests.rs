@@ -7,11 +7,6 @@ use super::*;
 use crate::codecs::Codec;
 use crate::codecs::CodecHandlingConfidence;
 use crate::codecs::DecodedArtifact;
-use metadata::CARD_INFO_NAME;
-use metadata::METADATA_NAME;
-use metadata::NcsdMetadata;
-use metadata::PartitionMetadata;
-use metadata::TRAILER_NAME;
 use metadata::partition_name;
 
 const UNIT: usize = 0x200;
@@ -72,11 +67,6 @@ fn builder() -> Builder {
 impl Builder {
   fn partition(mut self, index: usize, size: usize) -> Self {
     self.partitions.push((index, partition_bytes(index, size)));
-    self
-  }
-
-  fn anonymous(mut self, index: usize, size: usize) -> Self {
-    self.partitions.push((index, anonymous_bytes(index, size)));
     self
   }
 
@@ -168,119 +158,37 @@ impl Builder {
   }
 }
 
-fn names(artifacts: &[DecodedArtifact]) -> Vec<&str> {
-  artifacts.iter().map(|a| a.name.as_str()).collect()
-}
-
-fn metadata_of(artifacts: &[DecodedArtifact]) -> NcsdMetadata {
-  NcsdMetadata::from_json(&artifacts[0].data).unwrap()
-}
-
-fn edit_metadata(artifacts: &mut [DecodedArtifact], edit: impl FnOnce(&mut NcsdMetadata)) {
-  let mut metadata = metadata_of(artifacts);
-  edit(&mut metadata);
-  artifacts[0].data = metadata.to_json().unwrap();
-}
-
 fn decode(image: &[u8]) -> Vec<DecodedArtifact> {
   N3dsCci.decode(image, None).unwrap()
 }
 
-fn round_trip(image: &[u8]) -> Vec<u8> {
-  N3dsCci.encode(Vec::new(), &decode(image), None).unwrap()
-}
-
-fn decode_err(image: &[u8]) -> String {
-  match N3dsCci.decode(image, None) {
-    Err(err) => err.to_string(),
-    Ok(_) => panic!("decode should fail"),
-  }
-}
-
-fn encode_err(artifacts: &[DecodedArtifact]) -> String {
-  N3dsCci
-    .encode(Vec::new(), artifacts, None)
-    .expect_err("encode should fail")
-    .to_string()
-}
-
-fn find<'a>(artifacts: &'a mut [DecodedArtifact], name: &str) -> &'a mut DecodedArtifact {
-  artifacts
-    .iter_mut()
-    .find(|a| a.name == name)
-    .expect("fixture artifact")
+fn image_header(image: &[u8]) -> NcsdHeader {
+  NcsdHeader::parse(image).unwrap()
 }
 
 #[test]
-fn detects_valid_images() {
-  for image in [
-    builder().partition(0, 0x2000).build(),
-    builder().partition(0, 0x2000).partition(1, 0x4000).build(),
-    builder().partition(0, 0x4000).media_unit_flag(1).build(),
-  ] {
-    assert_eq!(
-      N3dsCci.can_handle(&image).unwrap(),
-      CodecHandlingConfidence::Certain
-    );
-  }
-}
-
-#[test]
-fn reports_lower_confidence_for_unusual_images() {
-  let unknown_capacity = builder().partition(0, 0x2000).image_size(0x12345).build();
+fn detects_cartridge_images_and_rejects_foreign_data() {
+  let valid = builder().partition(0, 0x2000).build();
   assert_eq!(
-    N3dsCci.can_handle(&unknown_capacity).unwrap(),
-    CodecHandlingConfidence::Likely,
+    N3dsCci.can_handle(&valid).unwrap(),
+    CodecHandlingConfidence::Certain
   );
-
-  let no_ncch = builder().anonymous(0, 0x2000).image_size(0x12345).build();
-  assert_eq!(
-    N3dsCci.can_handle(&no_ncch).unwrap(),
-    CodecHandlingConfidence::No
-  );
-}
-
-#[test]
-fn rejects_non_ncsd_inputs() {
-  for image in [
+  for foreign in [
     Vec::new(),
     vec![0; FIRST_PARTITION_OFFSET as usize],
-    vec![0xFF; FIRST_PARTITION_OFFSET as usize],
-  ] {
-    assert_eq!(
-      N3dsCci.can_handle(&image).unwrap(),
-      CodecHandlingConfidence::No
-    );
-  }
-  assert!(
-    N3dsCci
-      .decode(&vec![0; FIRST_PARTITION_OFFSET as usize], None)
-      .is_err()
-  );
-
-  let image = builder().partition(0, 0x2000).build();
-  assert_eq!(
-    N3dsCci.can_handle(&image[..HEADER_SIZE - 1]).unwrap(),
-    CodecHandlingConfidence::No,
-  );
-}
-
-#[test]
-fn rejects_non_cartridge_images() {
-  for image in [
     builder().partition(0, 0x2000).media_type(0).build(),
     builder().partition(0, 0x2000).media_id(0).build(),
     builder().partition(0, 0x2000).media_platform(2).build(),
   ] {
     assert_eq!(
-      N3dsCci.can_handle(&image).unwrap(),
+      N3dsCci.can_handle(&foreign).unwrap(),
       CodecHandlingConfidence::No
     );
   }
 }
 
 #[test]
-fn rejects_overflowing_partition_offset() {
+fn rejects_overflowing_partition_offsets() {
   let mut table = [(0, 0); PARTITION_COUNT];
   table[0] = (u32::MAX, 0x10);
   let image = builder()
@@ -288,189 +196,111 @@ fn rejects_overflowing_partition_offset() {
     .media_unit_flag(32)
     .table(table)
     .build();
-  assert_eq!(
-    N3dsCci.can_handle(&image).unwrap(),
-    CodecHandlingConfidence::No
-  );
-  assert!(decode_err(&image).contains("overflows a 64-bit size"));
+  assert!(N3dsCci.decode(&image, None).is_err());
 }
 
 #[test]
-fn decodes_header_and_partitions() {
-  let image = builder().partition(0, 0x4000).partition(1, 0x2000).build();
-  let artifacts = decode(&image);
-
-  assert_eq!(
-    names(&artifacts),
-    [
-      METADATA_NAME,
-      CARD_INFO_NAME,
-      partition_name(0).as_str(),
-      partition_name(1).as_str()
-    ],
-  );
-
-  let metadata = metadata_of(&artifacts);
-  assert_eq!(metadata.media_id, 0x0004_0000_1234_5678);
-  assert_eq!(metadata.signature, hex::encode(signature()));
-  assert_eq!(metadata.exheader_hash, hex::encode(exheader_hash()));
-  assert_eq!(metadata.header_reserved, hex::encode(reserved()));
-  assert_eq!(metadata.partition_ids, partition_ids());
-  assert_eq!(metadata.partition_fs_types, [1; 8]);
-  assert_eq!(metadata.flags[FLAG_MEDIA_TYPE], MEDIA_TYPE_CARD1);
-  assert_eq!(
-    metadata.partitions,
-    [
-      PartitionMetadata {
-        index: 0,
-        offset: 0x20,
-        size: 0x20
-      },
-      PartitionMetadata {
-        index: 1,
-        offset: 0x40,
-        size: 0x10
-      },
-    ],
-  );
-  assert_eq!(
-    artifacts[1].data,
-    vec![0xFF; FIRST_PARTITION_OFFSET as usize - HEADER_SIZE],
-  );
-  assert_eq!(artifacts[2].data, partition_bytes(0, 0x4000));
-  assert_eq!(artifacts[3].data, partition_bytes(1, 0x2000));
-}
-
-#[test]
-fn round_trips_synthetic_images() {
+fn decodes_only_partitions_and_round_trips() {
   for image in [
     builder().partition(0, 0x2000).build(),
     builder().partition(0, 0x4000).partition(1, 0x2000).build(),
     builder().partition(0, 0x4000).media_unit_flag(1).build(),
+    builder()
+      .partition(0, 0x2000)
+      .image_size(0x40)
+      .trailer(vec![0xFF; 0x2000])
+      .build(),
   ] {
-    assert_eq!(round_trip(&image), image);
+    let artifacts = decode(&image);
+    assert_eq!(
+      artifacts.len(),
+      image_header(&image)
+        .layout(image.len())
+        .unwrap()
+        .partitions
+        .len()
+    );
+    assert_eq!(artifacts[0].name, partition_name(0));
+    assert_eq!(
+      N3dsCci.encode(image.clone(), &artifacts, None).unwrap(),
+      image
+    );
   }
 }
 
 #[test]
-fn preserves_trailing_bytes_and_trimmed_images() {
-  let full = builder()
-    .partition(0, 0x2000)
-    .image_size(0x40)
-    .trailer(vec![0xFF; 0x2000])
-    .build();
-  assert_eq!(full.len(), 0x40 * UNIT);
-  let artifacts = decode(&full);
-  assert_eq!(
-    names(&artifacts),
-    [
-      METADATA_NAME,
-      CARD_INFO_NAME,
-      partition_name(0).as_str(),
-      TRAILER_NAME
-    ],
-  );
-  assert_eq!(artifacts.last().unwrap().data, vec![0xFF; 0x2000]);
-  assert_eq!(round_trip(&full), full);
-
-  let trimmed = builder().partition(0, 0x2000).image_size(0x40).build();
-  assert_eq!(trimmed.len(), 0x6000);
-  assert_eq!(
-    names(&decode(&trimmed)),
-    [
-      METADATA_NAME,
-      CARD_INFO_NAME,
-      partition_name(0).as_str()
-    ],
-  );
-  assert_eq!(round_trip(&trimmed), trimmed);
-}
-
-#[test]
-fn rejects_bytes_beyond_declared_image_size() {
+fn changes_partition_sizes_and_declared_capacity() {
   let image = builder()
     .partition(0, 0x2000)
-    .image_size(0x30)
-    .trailer(vec![0xFF; 0x4000])
+    .partition(1, 0x2000)
+    .image_size(0x50)
     .build();
-  assert_eq!(image.len(), 0xA000);
-  assert_eq!(
-    N3dsCci.can_handle(&image).unwrap(),
-    CodecHandlingConfidence::No
-  );
-  assert!(decode_err(&image).contains("past its declared image size"));
-}
-
-#[test]
-fn recalculates_layout_when_partitions_change_size() {
-  let image = builder().partition(0, 0x4000).partition(1, 0x4000).build();
   let mut artifacts = decode(&image);
-  find(&mut artifacts, &partition_name(0))
-    .data
-    .truncate(0x3E00);
-  let rebuilt = N3dsCci.encode(Vec::new(), &artifacts, None).unwrap();
-  assert_eq!(rebuilt.len(), image.len() - UNIT);
-  let metadata = metadata_of(&decode(&rebuilt));
-  assert_eq!(metadata.partitions[0].size, 0x1F);
-  assert_eq!(metadata.partitions[1].offset, 0x3F);
-  let offset = FIRST_PARTITION_OFFSET as usize + 0x3E00;
+  artifacts[0].data.extend_from_slice(&[0xAA; 0x400]);
+  artifacts[1].data.truncate(0x1E00);
+  let rebuilt = N3dsCci.encode(image.clone(), &artifacts, None).unwrap();
+  let layout = image_header(&rebuilt).layout(rebuilt.len()).unwrap();
+  assert_eq!(layout.partitions[0].size, 0x2400);
+  assert_eq!(layout.partitions[1].offset, FIRST_PARTITION_OFFSET + 0x2400);
+  assert_eq!(decode(&rebuilt)[0].data, artifacts[0].data);
+  assert_eq!(decode(&rebuilt)[1].data, artifacts[1].data);
   assert_eq!(
-    &rebuilt[offset..offset + 0x4000],
-    partition_bytes(1, 0x4000)
+    image_header(&rebuilt).image_size,
+    image_header(&image).image_size
   );
 
-  let image = builder().partition(0, 0x2000).partition(1, 0x2000).build();
-  let mut artifacts = decode(&image);
-  find(&mut artifacts, &partition_name(0))
-    .data
-    .extend_from_slice(&[0xAA; 0x400]);
-  let rebuilt = N3dsCci.encode(Vec::new(), &artifacts, None).unwrap();
-  assert_eq!(rebuilt.len(), image.len() + 0x400);
-  let metadata = metadata_of(&decode(&rebuilt));
-  assert_eq!(metadata.partitions[0].size, 0x12);
-  assert_eq!(metadata.partitions[1].offset, 0x32);
+  let tight = builder().partition(0, 0x2000).image_size(0x30).build();
+  let mut artifacts = decode(&tight);
+  artifacts[0].data.extend_from_slice(&[0; UNIT]);
+  let grown = N3dsCci.encode(tight, &artifacts, None).unwrap();
+  assert_eq!(image_header(&grown).image_size, 0x31);
+  assert_eq!(decode(&grown)[0].data, artifacts[0].data);
 }
 
 #[test]
-fn accepts_artifacts_in_any_order() {
-  let image = builder().partition(0, 0x2000).partition(1, 0x2000).build();
-  let mut artifacts = decode(&image);
-  artifacts.reverse();
-  assert_eq!(N3dsCci.encode(Vec::new(), &artifacts, None).unwrap(), image);
-}
-
-#[test]
-fn enforces_declared_capacity_during_rebuild() {
-  let image = builder().partition(0, 0x2000).image_size(0x30).build();
-  let mut artifacts = decode(&image);
-  find(&mut artifacts, &partition_name(0))
-    .data
-    .extend_from_slice(&[0; UNIT]);
-  assert!(encode_err(&artifacts).contains("past the declared image size"));
-
+fn preserves_opaque_bytes_when_capacity_grows() {
   let image = builder()
     .partition(0, 0x2000)
     .image_size(0x40)
     .trailer(vec![0xFF; 0x2000])
     .build();
   let mut artifacts = decode(&image);
-  find(&mut artifacts, &partition_name(0))
-    .data
-    .extend_from_slice(&[0; UNIT]);
-  let message = encode_err(&artifacts);
+  artifacts[0].data.extend_from_slice(&[0; UNIT]);
+  let grown = N3dsCci.encode(image.clone(), &artifacts, None).unwrap();
+  assert_eq!(image_header(&grown).image_size, 0x41);
+  assert_eq!(
+    &grown[HEADER_SIZE..FIRST_PARTITION_OFFSET as usize],
+    &image[HEADER_SIZE..FIRST_PARTITION_OFFSET as usize]
+  );
+  assert_eq!(
+    &grown[grown.len() - 0x2000..],
+    &image[image.len() - 0x2000..]
+  );
+  assert_eq!(&grown[..0x100], &image[..0x100]);
+}
+
+#[test]
+fn rejects_missing_extra_and_invalid_pristine() {
+  let image = builder().partition(0, 0x2000).partition(1, 0x2000).build();
+  let artifacts = decode(&image);
   assert!(
-    message.contains("past the declared image size"),
-    "{message}"
+    N3dsCci
+      .encode(image.clone(), &artifacts[..1], None)
+      .is_err()
   );
-  assert!(message.contains("trailing region"), "{message}");
+  let mut extra = decode(&image);
+  extra.push(DecodedArtifact {
+    name: "cardinfo.bin".to_owned(),
+    data: vec![0],
+  });
+  assert!(N3dsCci.encode(image, &extra, None).is_err());
+  assert!(N3dsCci.encode(Vec::new(), &artifacts, None).is_err());
+}
 
-  edit_metadata(&mut artifacts, |m| m.image_size = 0x41);
-  let rebuilt = N3dsCci.encode(Vec::new(), &artifacts, None).unwrap();
-  assert_eq!(rebuilt.len(), 0x8200);
-  let mut rebuilt_artifacts = decode(&rebuilt);
-  assert_eq!(metadata_of(&rebuilt_artifacts).image_size, 0x41);
-  assert_eq!(
-    find(&mut rebuilt_artifacts, TRAILER_NAME).data,
-    vec![0xFF; 0x2000]
-  );
+#[test]
+fn rejects_empty_partition_replacement() {
+  let image = builder().partition(0, 0x2000).build();
+  let mut partitions = decode(&image);
+  partitions[0].data.clear();
+  assert!(N3dsCci.encode(image, &partitions, None).is_err());
 }

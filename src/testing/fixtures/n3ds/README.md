@@ -38,19 +38,16 @@ section +0 (Application): offset=0x4000 size=0x2000
 section +1 (Manual):      offset=0x6000 size=0x4000
 ```
 
-pyctr accepted both files as valid CCIs, and the rebuilt image was byte-identical to the fixture (`cmp` clean). The decode artifacts were hashed individually too; `../cci.rs` records those hashes (name, size, SHA-256) and the `decode_golden` fixture pins them:
+pyctr accepted both files as valid CCIs, and the rebuilt image was byte-identical to the fixture (`cmp` clean). The `decode_golden` fixture pins the two decoded partitions (name, size, SHA-256):
 
 ```
-NCSD.json         1467 bytes   fdcb174cb0f729e28c3da7b55db9ea8c2e615df532dbb04d61d4a782eb6fa9b5
-cardinfo.bin      15872 bytes  cbc22f891cfbb9bbc70de30ce89b0d77e2a71d5343f93b7e51756f5dd9456970
 partition0.ncch   8192 bytes   c288c7beda83fa7b1b200304a8e4c1d24720255542653dc1f044d18f8858b888
 partition1.ncch   16384 bytes  d787991206e11e6fce6d9d3b8d72ce33f729ff6a4933e432ef90674e1414b0d0
-trailer.bin       8192 bytes   459ff52e3cd5e24d71acfa09fc52384415f63424f1b73b84e65e2e2c812ea218
 ```
 
 ### Modified rebuild
 
-A second golden case covers a *modified* rebuild: partition 0 is grown by 4 media units (0x800 bytes, filled with `0xA5`), and the metadata's `image_size` is raised from 0xC000 (0x60 units) to 0xC800 (0x64 units). The encoder lays the partitions out contiguously again and records a recalculated table:
+A second golden case grows partition 0 by 4 media units (0x800 bytes, filled with `0xA5`). The encoder moves partition 1 and the trailer, updates the partition table, and raises `image_size` from 0xC000 to 0xC800 automatically:
 
 ```
 0x0000 .. 0x4000   header + card info   (unchanged)
@@ -58,17 +55,17 @@ A second golden case covers a *modified* rebuild: partition 0 is grown by 4 medi
 0x6800 .. 0xA800   partition 1          (0x4000 bytes, 32 media units; unchanged data)
 0xA800 .. 0xC800   trailer              (0x2000 bytes; preserved verbatim)
 
-image_size = 0xC800 bytes (0x64 media units; raised in NCSD.json)
+image_size = 0xC800 bytes (0x64 media units)
 ```
 
-The trailing region is carried verbatim, so growing partition 0 pushes it past the *old* declared size. The encoder refuses that layout — it never truncates the trailer and never changes `image_size` on its own — and says so, naming `image_size` as the field to raise. Raising it is the one metadata change the case makes; the encoder then lays the partitions out contiguously and records the recalculated table. The result is exactly the declared size, with no room left over.
+The trailing region comes from the pristine and is preserved verbatim. The result is exactly the new declared size.
 
 - **Modified rebuilt SHA-256:** `00c022a35eca1400bc02837e14f11f2a8ac141b8a0d47791791104f209c07dc5`
 - **Modified rebuilt length:** `0xC800` bytes
 
-The case is *not* a check that a grown rebuild happens to come out at the declared size: the encoder is pinned there by unit tests too (`refuses_a_growth_whose_trailing_region_no_longer_fits`, `refuses_to_grow_a_partition_past_the_declared_size`).
+The E2E test pins this grown rebuild's SHA-256; unit tests check the updated partition offsets and header size.
 
-Independently validated with pyctr 0.7.6 the same way. The rebuild was produced through the CLI (`ludared build` after overriding `partition0.ncch` and editing `NCSD.json`) so the validation covers the codec as shipped, not just a test harness. pyctr parsed it and reported the recalculated sections:
+The same rebuilt bytes were independently validated with pyctr 0.7.6 when this golden case was created. The current E2E test produces that SHA-256 from the pristine and the grown `partition0.ncch`, without a metadata edit. pyctr reported the recalculated sections:
 
 ```
 media_id   = 0004000012345678
@@ -81,7 +78,7 @@ section +0 (Application): offset=0x4000 size=0x2800   sha256=ed393cc21a0d9ea5019
 section +1 (Manual):      offset=0x6800 size=0x4000   sha256=d787991206e11e6fce6d9d3b8d72ce33f729ff6a4933e432ef90674e1414b0d0
 ```
 
-The card info region (`0x200..0x4000`) and the trailer (`0xA800..0xC800`) were confirmed byte-identical to their artifacts, and the CLI build hashed to the same value the automated test pins.
+The card info region (`0x200..0x4000`) and relocated trailer (`0xA800..0xC800`) were confirmed byte-identical to the corresponding pristine bytes.
 
 [ctrtool](https://github.com/3DSGuy/Project_CTR) 1.3.0 was used as a second, independent implementation for both images. ctrtool's CCI processing aborts on *any* real CCI whose partitions declare a filesystem (its virtual-filesystem snapshot only accepts `fs type = None`), so it was built from source with that construction made non-fatal; everything else is stock. It reports, for the canonical fixture and the modified rebuild respectively:
 
@@ -97,15 +94,9 @@ RomSize:                0x00000064 blocks (Used: 0xA800)
 
 It accepted both — neither "content geometry exceeded media size" (used > declared) nor "Input stream too small" (file < used) was raised — and its declared sizes, used sizes and partition areas match the tables above, in its own media units.
 
-### `image_size`: what the codec does, and why
+### `image_size`
 
-`0x104` is the size of the NCSD image in media units. It bounds the *whole* image:
-
-- **A decode refuses an image longer than its declared size.** A trimmed image may be shorter — its file simply ends before the declared size — but bytes past the declared size belong to no part of the image, and a rebuild could not put them back, so they are an error rather than a trailer.
-- **An encode refuses a layout that no longer fits.** The trailing region is preserved verbatim and never truncated or padded, so a grown partition can push the image past the declared size. That is refused, with `image_size` named as the field to raise in `NCSD.json`.
-- **The declared size is never changed implicitly.** Only an explicit edit to `image_size` changes it.
-
-Real images are always a prefix of their declared size, so this rejects nothing a cartridge dump or a trim produces. It is deliberately stricter than either validator: pyctr reads the declared size without constraining the file, and ctrtool only requires `used <= declared` and `file >= used`, so both *accept* the old behaviour of emitting a longer file than the header describes. The format's own definition of the field makes that an invalid image, and the codec does not reproduce it.
+The field at `0x104` declares the NCSD image size in media units. Decode rejects an input longer than that size; a trimmed input may be shorter. Encode keeps the original declaration while it fits and raises it when resized partitions or the preserved trailer require more space, up to the field's `u32` limit.
 
 ### Round-trip guarantees
 
@@ -113,7 +104,7 @@ The golden coverage fixes what the encoder promises:
 
 - **Deterministic encoding.** For a given set of artifacts the encoder always produces the same bytes; the modified case above is what pins the recalculated-layout path.
 - **Byte-identical round-trips for the supported canonical layouts.** The unmodified fixture decodes and rebuilds to identical bytes, and the modified fixture rebuilds to a fixed, independently validated image.
-- **No universal bit-exact guarantee.** Layouts outside these cases — unusual partition arrangements, other trailing regions, or edits to the header fields — are not promised to round-trip bit-exactly. A rebuild always recalculates the partition table and preserves every artifact's content.
+- **No universal bit-exact guarantee.** Other supported layouts and trailing regions are not pinned by these fixtures. A rebuild recalculates the partition table and preserves card info and the trailer from the pristine.
 
 ### Where the golden tests live
 
@@ -139,12 +130,9 @@ Every byte comes from the deterministic rules in `nintendo_3ds_bcfnt.py`, run on
 - **File SHA-256:** `f1c2ea0e6954c0b453a2b2c8785017e4cc2d62d08d2953d96f49acafbefffad8`
 - **Rebuilt SHA-256:** `f1c2ea0e6954c0b453a2b2c8785017e4cc2d62d08d2953d96f49acafbefffad8` (decoding and rebuilding the fixture is an identity)
 
-The decoded artifacts are:
+The decoded artifact is the texture sheet; FINF, CWDH and CMAP come from the pristine:
 
 ```
-BCFNT.json          517 bytes   b6477d3a133adbdf1210d3e3f9ec3be3de55ab349f1344802c40a50c0b242f7e
-CWDH.json           368 bytes   3fbaa8f80cf9eb3e9ab3cbd6fd416a37a9e4f346c888e59f37dd127be78c82b2
-CMAP.json           357 bytes   8bf7c08e866e7bfac6564cefe79efce242055cae232231346464b3499c1eae56
 texture0.png        118 bytes   b0cd9e4924c3c5a0c580514db60919160b624ee8fd63cd1abc4f897ac58df689
 ```
 
@@ -152,18 +140,11 @@ texture0.png        118 bytes   b0cd9e4924c3c5a0c580514db60919160b624ee8fd63cd1a
 
 `bcfnt.py` from 3dstool was used as the reference oracle, with [pypng](https://github.com/drj11/pypng) installed only in a temporary directory. It is **not** a build or test dependency; the Rust tests read the committed bytes directly and never shell out.
 
-`python3 bcfnt.py -x -f font.bcfnt` accepted every BCFNT fixture and produced manifests whose `fontInfo`, `textureInfo`, `glyphWidths` and `glyphMap` agree with the Rust artifacts. Its extracted `sheet0.png` has the same dimensions and identical RGBA pixels as the Rust `texture0.png`; the PNG files themselves differ only in encoder compression and filtering.
+`python3 bcfnt.py -x -f font.bcfnt` accepted every BCFNT fixture and produced manifests whose `fontInfo`, `textureInfo`, `glyphWidths` and `glyphMap` agree with the parsed font structure. Its extracted `sheet0.png` has the same dimensions and identical RGBA pixels as the Rust `texture0.png`; the PNG files themselves differ only in encoder compression and filtering.
 
 The fixture generator writes the canonical layout itself rather than using `bcfnt.py -c`. The reference's create path has known defects that make it unsuitable as a fixture producer: it writes `end - 1` into the CWDH header, writes a count before direct/table CMAP data that its own parser does not read, and its big-endian BOM write is inverted. The Rust encoder follows the format described by 3dbrew and the reference *parser*: CWDH ends at `end`, direct CMAP payloads are just `indexOffset`, table payloads are just the `IndexTable`, and the BOM bytes are `FF FE` for little-endian and `FE FF` for big-endian.
 
-### Modified rebuild
-
-A second golden case covers a modified rebuild: the second CWDH entry's char width is raised from 6 to 42, and the second scan mapping (code `0x21`) is pointed at glyph 2 instead of glyph 1.
-
-- **Modified rebuilt SHA-256:** `e232100f9a6b857dad0120f507c0f346567116a97c7b351baf84a2078708ed51`
-- **Length:** 399 bytes (unchanged)
-
-The case is exercised both directly (`is_encode_golden`) and through the real CLI (`rebuilds_a_bcfnt_font_through_an_override`), which decodes the source, overrides `CWDH.json`, edits the width in the workspace, and runs `ludared build`.
+Only texture sheets are editable artifacts in the current codec. Widths and mappings are read from the pristine and are not independently editable through the CLI.
 
 ## `nintendo_3ds_bcfnt_padded.bcfnt`
 
@@ -181,9 +162,9 @@ The padded-layout companion reproduces the sheet placement seen in retail fonts:
 
 - **File SHA-256:** `f2356d96d0c502beadf040f58791745d7f709096e1c3eed0a96b99723b5a27ab`
 - **Size:** 443 bytes
-- **Rebuilt SHA-256:** `f1c2ea0e6954c0b453a2b2c8785017e4cc2d62d08d2953d96f49acafbefffad8` (the canonical fixture, 399 bytes)
+- **Unchanged rebuild:** byte-identical to this padded fixture
 
-The gap is not exposed as metadata, so decoding this file produces exactly the same artifacts as the canonical fixture and rebuilding it drops the gap, relocating `CWDH`, `CMAP` and the FINF pointers. The unit test `decodes_a_padded_layout_and_rebuilds_it_compactly` pins that behavior, and `rejects_nonzero_tglp_gap_bytes_instead_of_dropping_them` uses this fixture to prove a non-zero gap is refused rather than discarded.
+The gap is not an artifact. Rebuild reads it from the pristine, including non-zero bytes, and keeps the original section placement. E2E tests cover a non-zero gap and a trailing byte sequence.
 
 ## `nintendo_3ds_bcfnt_etc1.bcfnt`
 
@@ -193,12 +174,9 @@ The ETC1 companion uses the same FINF/CWDH/CMAP layout and a single 8x8 ETC1 she
 - **Size:** 175 bytes
 - **Rebuilt SHA-256:** `5c5cd56fa0a899dd8825ccda50ded6281b4f529205657ccb795b0e67e1a6badd` for this simple synthetic sheet
 
-The decoded artifacts are:
+The decoded artifact is:
 
 ```
-BCFNT.json          516 bytes   48e343ff3584a339b0727bf3aee988446c0be0b54002d2709eb4407800daf9a9
-CWDH.json           368 bytes   3fbaa8f80cf9eb3e9ab3cbd6fd416a37a9e4f346c888e59f37dd127be78c82b2
-CMAP.json           357 bytes   8bf7c08e866e7bfac6564cefe79efce242055cae232231346464b3499c1eae56
 texture0.png        118 bytes   d851e4bea23058376cd552a42c83b6e7a2833e235ebceeeaf2cd93fac9a43cc2
 ```
 
@@ -207,8 +185,7 @@ texture0.png        118 bytes   d851e4bea23058376cd552a42c83b6e7a2833e235ebceeea
 - **Bit-exact for uncompressed formats.** The canonical RGBA8 fixture and other linear formats reproduce their native bytes when no artifact changes; this is verified by `is_bit_exact`.
 - **Deterministic.** Decoding and encoding the same artifacts always produces the same bytes, including the PNG artifacts and their recorded SHA-256s. The ETC1 encoder evaluates a fixed candidate order and has no randomness.
 - **ETC1/ETC1A4 are lossy.** Recompression is not guaranteed to reproduce the original blocks. The synthetic ETC1 fixture happens to re-encode byte-for-byte because its blocks are simple, but the codec does not claim that in general.
-- **Canonical section order.** Rebuilds place `TGLP`, then every `CWDH`, then every `CMAP`. Files with a different physical section order are decoded and rebuilt into this canonical order rather than preserved verbatim.
-- **Compact TGLP placement.** The encoder writes sheet data immediately after the TGLP header (0x54 for these fixed headers), so a canonical font carries no gap bytes. The format documentation imposes no alignment on the sheet data offset, so none is invented: the earliest legal offset is used. Gap bytes are never an artifact, and non-zero gap or trailing bytes in inputs are rejected rather than silently discarded.
+- **Pristine layout.** Rebuild reads the section order, TGLP gap and trailing bytes from the original font. These bytes are not editable artifacts.
 - **Preserved unknown data.** CWDH padding, CMAP padding, CMAP's unknown field, FINF's reserved byte, and the header magic/version/byte order are carried through.
 - **Texture edits.** Each sheet has exactly one artifact. Every format except HILO8 uses an editable PNG, including ETC1 and ETC1A4. HILO8 stays native `.bin`.
 

@@ -25,9 +25,26 @@ pub(super) const TAG_FILE_ENTRY: u16 = 261;
 pub(super) struct UdfFile {
   pub(super) path: String,
   pub(super) aliases: Vec<String>,
-  pub(super) data: Vec<u8>,
+  pub(super) length: usize,
   pub(super) extents: Vec<DataExtent>,
   pub(super) file_entry_offsets: Vec<u64>,
+  pub(super) identifier_offsets: Vec<u64>,
+}
+
+impl UdfFile {
+  // ISO can describe a single contiguous file whose UDF representation
+  // needs several recorded extents because their lengths are 30-bit fields.
+  pub(super) fn shares_iso_range(&self, offset: u64, length: usize) -> bool {
+    self.length == length
+      && self
+        .extents
+        .first()
+        .is_some_and(|first| first.offset == offset)
+      && self
+        .extents
+        .windows(2)
+        .all(|pair| pair[0].offset + pair[0].length as u64 == pair[1].offset)
+  }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -52,6 +69,10 @@ pub(super) struct PartitionMap {
 pub(super) struct UdfReading {
   pub(super) revision: u16,
   pub(super) files: Vec<UdfFile>,
+  pub(super) partition_start: u32,
+  pub(super) partition_length: u32,
+  pub(super) fixed_end: u64,
+  pub(super) has_space_map: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -110,6 +131,7 @@ pub(super) fn read_udf(image: &[u8]) -> Result<UdfReading, CodecError> {
     },
   ];
   let mut found_terminator = false;
+  let mut has_space_map = false;
 
   for index in 0..sequence_blocks {
     let descriptor_block = sequence_location.checked_add(index).ok_or_else(|| {
@@ -141,6 +163,7 @@ pub(super) fn read_udf(image: &[u8]) -> Result<UdfReading, CodecError> {
         let number = u16_at(descriptor, 22)?;
         let start = u32_at(descriptor, 188)?;
         let length = u32_at(descriptor, 192)?;
+        has_space_map |= descriptor[56..184].iter().any(|byte| *byte != 0);
         partitions.insert(
           number,
           Partition {
@@ -190,6 +213,7 @@ pub(super) fn read_udf(image: &[u8]) -> Result<UdfReading, CodecError> {
         }
         lvd = Some((descriptor.to_vec(), long_address(descriptor, 248)?));
       }
+      7 => has_space_map |= u32_at(descriptor, 20)? != 0,
       _ => {}
     }
   }
@@ -294,19 +318,14 @@ pub(super) fn read_udf(image: &[u8]) -> Result<UdfReading, CodecError> {
         .iter()
         .any(|offset| existing.file_entry_offsets.contains(offset))
     }) {
-      if existing.extents != file.extents || existing.data.len() != file.data.len() {
+      if existing.extents != file.extents || existing.length != file.length {
         return Err(CodecError::Message(format!(
           "UDF hard-link paths '{}' and '{}' share a File Entry but disagree about its allocation",
           existing.path, file.path
         )));
       }
-      if existing.data != file.data {
-        return Err(CodecError::Message(format!(
-          "UDF hard-link paths '{}' and '{}' share a File Entry but yield different data",
-          existing.path, file.path
-        )));
-      }
       existing.aliases.extend(file.aliases);
+      existing.identifier_offsets.extend(file.identifier_offsets);
       continue;
     }
     unique.push(file);
@@ -314,9 +333,33 @@ pub(super) fn read_udf(image: &[u8]) -> Result<UdfReading, CodecError> {
 
   validate_udf_allocations(&unique, &protected)?;
 
+  let movable: BTreeSet<_> = unique
+    .iter()
+    .flat_map(|file| file.file_entry_offsets.iter().copied())
+    .collect();
+  // Reserve VDS and integrity sequences use absolute locations. A bridge
+  // shift must not move either as an untracked ISO opaque region.
+  let reserve = extent_ad(anchor, 24)?;
+  let integrity = extent_ad(&lvd, 432)?;
+  let fixed_end = protected
+    .iter()
+    .filter(|range| !movable.contains(&range.offset))
+    .map(|range| range.offset + range.length)
+    .chain(
+      [reserve, integrity]
+        .into_iter()
+        .filter(|(length, _)| *length != 0)
+        .map(|(length, location)| u64::from(location) * UDF_BLOCK_SIZE_U64 + u64::from(length)),
+    )
+    .max()
+    .unwrap_or(0);
   Ok(UdfReading {
+    fixed_end,
     revision,
     files: unique,
+    partition_start: partition.start,
+    partition_length: partition.length,
+    has_space_map,
   })
 }
 
@@ -350,8 +393,9 @@ fn walk_directory(
     description: format!("UDF File Entry for directory '{path}'"),
   });
   let fe = descriptor_at(image, offset, TAG_FILE_ENTRY)?;
-  let (directory_data, directory_extents) = read_file_data(image, partition, offset, fe)?;
-  for extent in directory_extents {
+  let (length, directory_extents) = read_extents(image, partition, fe)?;
+  let directory_data = contents(image, &directory_extents, length);
+  for extent in &directory_extents {
     protected.push(ProtectedRange {
       offset: extent.offset,
       length: extent.length as u64,
@@ -370,6 +414,7 @@ fn walk_directory(
         "UDF directory '{path}' contains tag {tag}, expected a File Identifier Descriptor"
       )));
     }
+    let record_start = cursor;
     let record = &directory_data[cursor..];
     check_tag(record, TAG_FILE_IDENTIFIER)?;
     let characteristics = *record.get(18).ok_or_else(|| {
@@ -433,25 +478,65 @@ fn walk_directory(
         length: BLOCK_SIZE as u64,
         description: format!("UDF File Entry for '{child_path}'"),
       });
-      let (data, extents) = read_file_data(image, partition, child_offset, child)?;
+      let (length, extents) = read_extents(image, partition, child)?;
       files.push(UdfFile {
         path: child_path.clone(),
         aliases: vec![child_path.clone()],
-        data,
+        length,
         extents,
         file_entry_offsets: vec![child_offset as u64],
+        identifier_offsets: vec![extent_offset(
+          &directory_extents,
+          record_start,
+        )?],
       });
     }
   }
   Ok(())
 }
 
-fn read_file_data(
+fn extent_offset(extents: &[DataExtent], mut position: usize) -> Result<u64, CodecError> {
+  for extent in extents {
+    if position < extent.length {
+      return extent
+        .offset
+        .checked_add(position as u64)
+        .ok_or_else(|| CodecError::Message("UDF directory record offset overflows".to_owned()));
+    }
+    position -= extent.length;
+  }
+  Err(CodecError::Message(
+    "UDF directory record lies outside its allocation".to_owned(),
+  ))
+}
+
+// Only extents validated against this image by read_extents reach this iterator.
+pub(super) fn chunks<'a>(
+  image: &'a [u8],
+  extents: &'a [DataExtent],
+  mut length: usize,
+) -> impl Iterator<Item = &'a [u8]> {
+  extents.iter().map(move |extent| {
+    let count = length.min(extent.length);
+    length -= count;
+    let start = usize::try_from(extent.offset).expect("validated UDF image offset");
+    &image[start..start + count]
+  })
+}
+
+pub(super) fn contents(image: &[u8], extents: &[DataExtent], length: usize) -> Vec<u8> {
+  let mut result = Vec::with_capacity(length);
+  for chunk in chunks(image, extents, length) {
+    result.extend_from_slice(chunk);
+  }
+  result
+}
+
+fn read_extents(
   image: &[u8],
   partition: Partition,
-  entry_offset: usize,
   entry: &[u8],
-) -> Result<(Vec<u8>, Vec<DataExtent>), CodecError> {
+) -> Result<(usize, Vec<DataExtent>), CodecError> {
   let file_length = usize::try_from(u64_at(entry, 56)?)
     .map_err(|_| CodecError::Message("UDF file length does not fit this machine".to_owned()))?;
   let extended_attributes = u32_at(entry, 168)? as usize;
@@ -497,7 +582,6 @@ fn read_file_data(
     )));
   }
 
-  let mut result = Vec::new();
   let mut extents = Vec::new();
   let mut remaining = file_length;
   for descriptor in allocation_data.chunks_exact(descriptor_size) {
@@ -545,16 +629,6 @@ fn read_file_data(
         image.len()
       )));
     }
-    let end = start
-      .checked_add(count)
-      .ok_or_else(|| CodecError::Message("UDF file data range overflows".to_owned()))?;
-    let bytes = image.get(start..end).ok_or_else(|| {
-      CodecError::Message(format!(
-        "UDF file extent at block {absolute} lies outside the {}-byte image",
-        image.len()
-      ))
-    })?;
-    result.extend_from_slice(bytes);
     if extent_length > 0 {
       let extent_end = offset
         .checked_add(extent_length as u64)
@@ -575,9 +649,8 @@ fn read_file_data(
     remaining -= count;
   }
 
-  debug_assert_eq!(result.len(), file_length);
-  let _ = entry_offset;
-  Ok((result, extents))
+  debug_assert_eq!(remaining, 0);
+  Ok((file_length, extents))
 }
 
 fn validate_udf_allocations(
@@ -620,12 +693,6 @@ fn validate_udf_allocations(
     }
   }
   Ok(())
-}
-
-fn image_range(image: &[u8], offset: u64, length: usize) -> Option<&[u8]> {
-  let start = usize::try_from(offset).ok()?;
-  let end = start.checked_add(length)?;
-  image.get(start..end)
 }
 
 pub(super) fn validate_bridge_allocations(
@@ -714,11 +781,8 @@ pub(super) fn validate_bridge_allocations(
           continue;
         }
 
-        let shared = file.extents.len() == 1
-          && extent.offset == iso_offset
-          && file.data.len() == iso_length
-          && image_range(image, iso_offset, iso_length)
-            .is_some_and(|bytes| file.data.as_slice() == bytes);
+        // Both views refer to the same contiguous bytes in this image.
+        let shared = file.shares_iso_range(iso_offset, iso_length);
         if !shared {
           return Err(CodecError::Message(format!(
             "UDF file '{}' allocation overlaps ISO 9660 file '{}' without matching its physical extent and length",

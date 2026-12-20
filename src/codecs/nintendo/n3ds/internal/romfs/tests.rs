@@ -6,6 +6,21 @@
 use super::*;
 use crate::codecs::{Codec, CodecHandlingConfidence, DecodedArtifact};
 
+#[test]
+fn public_codec_exposes_only_files_and_rebuilds_from_pristine() {
+  let source = encode(&sample_artifacts());
+  let artifacts = N3dsRomFs.decode(&source, None).unwrap();
+  assert!(
+    artifacts
+      .iter()
+      .all(|artifact| artifact.name.starts_with("files/"))
+  );
+  assert_eq!(
+    N3dsRomFs.encode(source.clone(), &artifacts, None).unwrap(),
+    source
+  );
+}
+
 fn sample_metadata() -> RomfsMetadata {
   RomfsMetadata {
     magic_id: 0x10000,
@@ -73,28 +88,24 @@ fn sample_metadata() -> RomfsMetadata {
 }
 
 fn sample_artifacts() -> Vec<DecodedArtifact> {
-  let metadata = sample_metadata();
-  let mut artifacts = vec![DecodedArtifact {
-    name: METADATA_NAME.to_owned(),
-    data: metadata.to_json().unwrap(),
-  }];
-  artifacts.push(DecodedArtifact {
-    name: "files/hello.txt".to_owned(),
-    data: (0..0x21u8).collect(),
-  });
-  artifacts.push(DecodedArtifact {
-    name: "files/text/chapter1.txt".to_owned(),
-    data: vec![0xAB; 0x11],
-  });
-  artifacts.push(DecodedArtifact {
-    name: "files/text/empty".to_owned(),
-    data: Vec::new(),
-  });
-  artifacts
+  vec![
+    DecodedArtifact {
+      name: "files/hello.txt".to_owned(),
+      data: (0..0x21u8).collect(),
+    },
+    DecodedArtifact {
+      name: "files/text/chapter1.txt".to_owned(),
+      data: vec![0xAB; 0x11],
+    },
+    DecodedArtifact {
+      name: "files/text/empty".to_owned(),
+      data: Vec::new(),
+    },
+  ]
 }
 
 fn encode(artifacts: &[DecodedArtifact]) -> Vec<u8> {
-  N3dsRomFs.encode(Vec::new(), artifacts, None).unwrap()
+  N3dsRomFs::rebuild(&sample_metadata(), artifacts).unwrap()
 }
 
 fn decode(image: &[u8]) -> Vec<DecodedArtifact> {
@@ -116,10 +127,6 @@ fn two_root_file_image() -> Vec<u8> {
     .collect();
   let artifacts = vec![
     DecodedArtifact {
-      name: METADATA_NAME.to_owned(),
-      data: metadata.to_json().unwrap(),
-    },
-    DecodedArtifact {
       name: "files/alpha".to_owned(),
       data: b"alpha---".to_vec(),
     },
@@ -128,7 +135,7 @@ fn two_root_file_image() -> Vec<u8> {
       data: b"bravo---".to_vec(),
     },
   ];
-  encode(&artifacts)
+  N3dsRomFs::rebuild(&metadata, &artifacts).unwrap()
 }
 
 fn overwrite_file_name(image: &mut [u8], entry_index: usize, name: &[u16]) {
@@ -172,15 +179,17 @@ fn round_trips_a_built_image() {
   assert_eq!(
     names,
     [
-      METADATA_NAME,
       "files/hello.txt",
       "files/text/chapter1.txt",
       "files/text/empty"
     ]
   );
-  assert_eq!(artifacts[1].data, (0..0x21u8).collect::<Vec<u8>>());
-  assert_eq!(artifacts[3].data, Vec::<u8>::new());
-  assert_eq!(encode(&artifacts), image);
+  assert_eq!(artifacts[0].data, (0..0x21u8).collect::<Vec<u8>>());
+  assert_eq!(artifacts[2].data, Vec::<u8>::new());
+  assert_eq!(
+    N3dsRomFs.encode(image.clone(), &artifacts, None).unwrap(),
+    image
+  );
 }
 
 #[test]
@@ -193,14 +202,17 @@ fn rebuilds_after_edits() {
     .unwrap();
   chapter.data = vec![0xCD; 0x40];
 
-  let rebuilt = encode(&artifacts);
+  let rebuilt = N3dsRomFs.encode(image, &artifacts, None).unwrap();
   assert_eq!(
     N3dsRomFs.can_handle(&rebuilt).unwrap(),
     CodecHandlingConfidence::Certain
   );
   let artifacts = decode(&rebuilt);
-  assert_eq!(artifacts[2].data, vec![0xCD; 0x40]);
-  assert_eq!(encode(&artifacts), rebuilt);
+  assert_eq!(artifacts[1].data, vec![0xCD; 0x40]);
+  assert_eq!(
+    N3dsRomFs.encode(rebuilt.clone(), &artifacts, None).unwrap(),
+    rebuilt
+  );
 }
 
 #[test]
@@ -222,7 +234,7 @@ fn rejects_foreign_data() {
 fn refuses_missing_or_extra_artifacts() {
   let artifacts = sample_artifacts();
   let err = N3dsRomFs
-    .encode(Vec::new(), &artifacts[..2], None)
+    .encode(encode(&sample_artifacts()), &artifacts[..1], None)
     .expect_err("a missing file must fail")
     .to_string();
   assert!(err.contains("files/text/chapter1.txt"), "{err}");
@@ -233,7 +245,7 @@ fn refuses_missing_or_extra_artifacts() {
     data: vec![0],
   });
   let err = N3dsRomFs
-    .encode(Vec::new(), &artifacts, None)
+    .encode(encode(&sample_artifacts()), &artifacts, None)
     .expect_err("an unexpected file must fail")
     .to_string();
   assert!(err.contains("surprise"), "{err}");
@@ -241,12 +253,9 @@ fn refuses_missing_or_extra_artifacts() {
 
 #[test]
 fn refuses_a_tree_without_a_root() {
-  let mut artifacts = sample_artifacts();
   let mut metadata = sample_metadata();
   metadata.directories.remove(0);
-  artifacts[0].data = metadata.to_json().unwrap();
-  let err = N3dsRomFs
-    .encode(Vec::new(), &artifacts, None)
+  let err = N3dsRomFs::rebuild(&metadata, &sample_artifacts())
     .expect_err("a rootless tree must fail")
     .to_string();
   assert!(err.contains("root"), "{err}");
@@ -329,10 +338,6 @@ fn rejects_overlapping_file_and_directory_artifact_paths() {
   ];
   let collision = vec![
     DecodedArtifact {
-      name: METADATA_NAME.to_owned(),
-      data: metadata.to_json().unwrap(),
-    },
-    DecodedArtifact {
       name: "files/text".to_owned(),
       data: b"file----".to_vec(),
     },
@@ -341,7 +346,7 @@ fn rejects_overlapping_file_and_directory_artifact_paths() {
       data: b"chapter-".to_vec(),
     },
   ];
-  let Err(error) = N3dsRomFs.encode(Vec::new(), &collision, None) else {
+  let Err(error) = N3dsRomFs::rebuild(&metadata, &collision) else {
     panic!("a file path cannot also be a parent of another path");
   };
   let error = error.to_string();
@@ -387,17 +392,17 @@ fn preserves_invalid_utf16_names_with_safe_artifact_paths() {
   );
 
   let artifacts = decode(&image);
-  assert_eq!(artifacts[2].name, "files/_romfs_raw_00d87200610076006f00");
-  let metadata = RomfsMetadata::from_json(&artifacts[0].data).unwrap();
+  assert_eq!(artifacts[1].name, "files/_romfs_raw_00d87200610076006f00");
+  let metadata = N3dsRomFs::parse(&image, None, None).unwrap();
   assert_eq!(
     metadata.files[1].name_raw.as_deref(),
     Some("00d87200610076006f00")
   );
 
-  let rebuilt = encode(&artifacts);
+  let rebuilt = N3dsRomFs.encode(image, &artifacts, None).unwrap();
   let rebuilt_artifacts = decode(&rebuilt);
-  assert_eq!(rebuilt_artifacts[2].name, artifacts[2].name);
-  assert_eq!(rebuilt_artifacts[2].data, artifacts[2].data);
+  assert_eq!(rebuilt_artifacts[1].name, artifacts[1].name);
+  assert_eq!(rebuilt_artifacts[1].data, artifacts[1].data);
 }
 
 #[test]
@@ -439,7 +444,9 @@ fn preserves_all_three_ivfc_reserved_words() {
   image[0x38..0x3C].copy_from_slice(&0x5566_7788u32.to_le_bytes());
   image[0x50..0x54].copy_from_slice(&0x99AA_BBCCu32.to_le_bytes());
 
-  let rebuilt = encode(&decode(&image));
+  let rebuilt = N3dsRomFs
+    .encode(image.clone(), &decode(&image), None)
+    .unwrap();
   assert_eq!(rebuilt, image);
 }
 
@@ -450,4 +457,24 @@ fn hash_bucket_counts_follow_the_makerom_rule() {
   assert_eq!(hash_table_count(4), 5);
   assert_eq!(hash_table_count(18), 19);
   assert_eq!(hash_table_count(20), 23);
+}
+
+pub(crate) fn romfs_source() -> Vec<u8> {
+  let mut metadata = sample_metadata();
+  metadata.directories[1].name = "data".into();
+  metadata.files.remove(1);
+  metadata.files[0].name = "hello.bin".into();
+  metadata.files[0].size = 8;
+  metadata.files[1].parent = "data".into();
+  let files = [
+    DecodedArtifact {
+      name: "files/hello.bin".to_owned(),
+      data: b"syntheti".to_vec(),
+    },
+    DecodedArtifact {
+      name: "files/data/empty".to_owned(),
+      data: Vec::new(),
+    },
+  ];
+  N3dsRomFs::rebuild(&metadata, &files).unwrap()
 }

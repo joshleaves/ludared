@@ -113,10 +113,9 @@ Ludared is not involved in any of those checks.
 `src/testing/codecs/e2e/nintendo/{darc,sarc,lz10,lz11}.rs` extend the existing
 `CodecE2E` properties with these fixtures:
 
-- **`decode_golden`** — extracted paths, sizes and SHA-256s, plus the recorded
-  metadata artifacts (`DARC.json`, `SARC.json`) and, for the streams, the
-  decompressed archive hash. The expectations come from the tool output and the
-  source content, never from Ludared's encoder.
+- **`decode_golden`** — extracted file paths, sizes and SHA-256s and, for raw
+  streams, the decompressed archive hash. The expectations come from the tool
+  output and the source content, never from Ludared's encoder.
 - **`bit_exact`** — both archives rebuild byte-for-byte unchanged, including
   the SARC fixture's `0x77` bytes of trailing zero padding.
 - **`rebuilds_independent_streams_equivalently`** — the rebuilt LZ10/LZ11
@@ -127,8 +126,8 @@ Ludared is not involved in any of those checks.
   all four streams: the DARC streams are 4 bytes shorter and the SARC streams
   are the same length but differ in their tokens.
 
-`DARC.json` decodes to 1097 bytes (`e04e9474…`) and `SARC.json` to 1139 bytes
-(`200008b1…`); those hashes are pinned in the `decode_golden` fixtures.
+Archive headers, names, padding and trailing bytes are read from the pristine
+when rebuilding; neither codec emits a metadata artifact.
 
 ## Regenerating
 
@@ -179,9 +178,8 @@ python3 src/testing/fixtures/nintendo/generate_nintendo_archives.py \
 
 Adding or removing a file is not covered there: the CLI can only override
 artifacts the decode tree already contains (`project::add_override` resolves the
-virtual path against the manifest), and a metadata edit that adds or drops a
-node leaves an artifact unmatched, which the codecs refuse. Doing that through
-the CLI would need a new operation, not a new test.
+virtual path against the manifest). Both codecs require the same files as the
+pristine archive.
 
 ## Interoperability notes
 
@@ -197,8 +195,5 @@ the CLI would need a new operation, not a new test.
   table to 0x80, both of which Ludared preserves on rebuild.
 - **SARC trailing padding round-trips.** 3DSkit pads the file to a 0x80
   boundary after the last node but excludes that padding from the header's
-  total size (`0x989` declared, `0xa00` on disk). An all-zero tail is recorded
-  as `trailing_zeros` (its length) instead of as a hex string of zeros, so a
-  padded archive stays compact in metadata and still rebuilds byte-for-byte.
-  A tail with any non-zero byte keeps its exact bytes in `trailing`, and both
-  fields are absent when the archive ends at its declared size.
+  total size (`0x989` declared, `0xa00` on disk). Rebuild reads that tail from
+  the pristine, including non-zero bytes, and keeps it byte-for-byte.

@@ -101,10 +101,10 @@ impl LuaCodec {
   ///
   /// The constructor proved every entry point is there, so this only fails if the
   /// file was rewritten underneath the codec between discovery and the call.
-  fn entry(id: &String, module: &mlua::Table, name: &str) -> Result<mlua::Function, ScriptError> {
+  fn entry(id: &str, module: &mlua::Table, name: &str) -> Result<mlua::Function, ScriptError> {
     module
       .get(name)
-      .map_err(|_| ScriptError::InvalidCodecFunction(id.clone(), name.into()))
+      .map_err(|_| ScriptError::InvalidCodecFunction(id.to_owned(), name.into()))
   }
 
   /// The codec arguments as its script sees them: the string it was handed, or

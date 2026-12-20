@@ -82,11 +82,11 @@ impl Codec for Lz11 {
   )]
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
-    compression::encode(Format::Lz11, artifacts, args)
+    compression::encode(Format::Lz11, &pristine, artifacts, args)
   }
 }
 

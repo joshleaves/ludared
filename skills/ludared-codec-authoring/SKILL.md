@@ -75,8 +75,8 @@ the limits. Follow the existing ones in tone and detail.
 pub enum CodecKind { Rebuild, Patch }
 ```
 
-- `Rebuild` constructs the whole parent from its artifacts. `encode` receives
-  an **empty** `original` and must not read it.
+- `Rebuild` constructs the whole parent from its artifacts and the pristine
+  parent. `encode` receives the pristine parent bytes in `original`.
 - `Patch` modifies the current parent. `encode` receives the parent's bytes by
   value and returns the modified buffer, preserving everything the artifacts do
   not cover.
@@ -168,45 +168,21 @@ where a typo should be an error rather than a silent default.
 
 The same argument struct is used by `decode` and `encode`.
 
-## Metadata sidecars
+## Reconstruction metadata
 
-Some formats need reconstruction information that is not represented by the
-other decoded artifacts (for example, file order or a partition table).
-
-One possible strategy is to emit a metadata artifact alongside the extracted
-files. The ISO9660 and CCI codecs place this artifact first, allowing `encode`
-to retrieve it by position:
-
-```rust
-let mut artifacts = Vec::with_capacity(entries.len() + 1);
-artifacts.push(DecodedArtifact { name: METADATA_NAME.to_owned(), data: metadata.to_json()? });
-artifacts.extend(entries.into_iter().map(|entry| DecodedArtifact { ... }));
-````
-
-On the encode side:
-```rust
-let (metadata_artifact, files) = artifacts.split_first().ok_or_else(|| {
-  CodecError::Message(format!("Expected a metadata artifact, found none among {} artifacts", artifacts.len()))
-})?;
-```
-This is an implementation strategy, not a framework requirement.
-
-The metadata is a regular artifact: it is listed, can be overridden, and
-modifying it affects reconstruction. The codec must validate consistency
-between its metadata and the other artifacts.
-
-For substantial metadata handling, a separate module may be useful.
-Existing examples:
-
-* src/codecs/cdrom/iso9660/metadata.rs
-* src/codecs/nintendo/n3ds/container/cci/metadata.rs
+Rebuild codecs receive the pristine parent in `encode`. Decode emits only
+contained files or useful payloads. Read directory tables, file order, padding
+and other reconstruction data from the pristine; do not emit artifacts solely
+to carry metadata. Recalculate sizes, offsets, hashes and capacities affected
+by changed file contents. Reject changes only when the format cannot represent
+them or the codec cannot safely update the required references.
 
 ## Round-trip expectations
 
 For a lossless codec:
 
 ```
-Rebuild: encode(Vec::new(), decode(input, args), args) == input
+Rebuild: encode(input.to_vec(), decode(input, args), args) == input
 Patch:   encode(input.to_vec(), decode(input, args), args) == input
 ```
 
@@ -220,9 +196,7 @@ Legitimate exceptions, which must be documented in the codec's description:
 - the format itself does not round-trip (the ISO 9660 codec writes plain
   Level 1 images, so Rock Ridge data is lost);
 - a checksum or a header field is recomputed (the SNES cartridge codecs
-  finalise the checksum, so an image that never had one comes back with one);
-- the format forbids a change the codec refuses to make (the CCI codec refuses
-  to grow a partition past the declared image size).
+  finalise the checksum, so an image that never had one comes back with one).
 
 A codec that cannot promise a byte-exact round trip says so in its
 description. It must never silently produce something else.
@@ -315,9 +289,9 @@ Three properties, implemented by the `CodecE2E` trait in
 
 | Property | Asserts |
 |---|---|
-| `bit_exact` | `encode(&[], &decode(input), args) == input` (the input is passed as `original` for a patch codec) |
+| `bit_exact` | `encode(input, decode(input, args), args) == input` |
 | `decode_golden` | the decode produces the recorded artifacts, identified by name, size and SHA-256 |
-| `encode_golden` | `encode(artifacts, args)` produces the recorded bytes, pinned to a SHA-256 |
+| `encode_golden` | `encode(pristine, artifacts, args)` produces the recorded bytes, pinned to a SHA-256 |
 
 ```rust
 pub(crate) struct N3dsCciE2E;

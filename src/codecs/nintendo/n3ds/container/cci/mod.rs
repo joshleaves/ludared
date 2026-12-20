@@ -1,11 +1,8 @@
 //! Nintendo 3DS CCI (NCSD) cartridge image codec.
 //!
-//! Extracts header metadata, opaque card info, NCCH partitions and trailing
-//! bytes. Rebuilding recalculates partition offsets and sizes, but does not
+//! Extracts NCCH partitions. Rebuilding preserves header and opaque bytes
+//! from the pristine image and recalculates partition offsets and sizes, but does not
 //! decrypt partitions or verify or regenerate signatures.
-//!
-//! The declared image size is a capacity, not necessarily the physical length:
-//! trimmed images are accepted, but a rebuild cannot exceed that capacity.
 
 use log::trace;
 use serde::Deserialize;
@@ -22,10 +19,7 @@ use crate::codecs::common::bytes::{
 use crate::codecs::errors::CodecError;
 use crate::codecs::nintendo::n3ds::common::hex_field;
 use crate::codecs::nintendo::n3ds::container::media_unit::media_unit_size;
-use metadata::{
-  CARD_INFO_NAME, METADATA_NAME, NcsdMetadata, PartitionMetadata, TRAILER_NAME, partition_index,
-  partition_name,
-};
+use metadata::{NcsdMetadata, PartitionMetadata, partition_index, partition_name};
 
 pub(crate) mod metadata;
 
@@ -36,16 +30,14 @@ const CODEC_ID: &str = "std/nintendo/3ds/container/cci";
 const CODEC_NAME: &str = "Nintendo 3DS CCI (NCSD) cartridge image";
 const CODEC_DESC: &str = r#"Nintendo 3DS CCI (CTR Cart Image)
 
-Extracts NCSD cartridge images into:
-- NCSD.json: cartridge header metadata, including the original RSA signature.
-- cardinfo.bin: opaque data between the header and the first partition.
-- partitionN.ncch: complete NCCH partitions, preserved without decryption.
-- trailer.bin: trailing data, when present.
+Extracts NCSD cartridge images into partitionN.ncch artifacts, each a complete
+NCCH partition preserved without decryption. The header, card info and trailing
+bytes come from the pristine image.
 
 Rebuilding recalculates partition offsets and sizes while preserving the
 remaining header fields and opaque data. Partitions can be resized or replaced,
-provided they remain media-unit aligned and fit within the declared image
-capacity (image_size in NCSD.json).
+provided they remain media-unit aligned. The declared image size grows when
+the rebuilt partitions and trailer need more space.
 
 This codec does not decrypt NCCH partitions, validate signatures or generate
 new ones. Modified images are not guaranteed to boot on retail hardware.
@@ -160,23 +152,7 @@ impl Codec for N3dsCci {
 
     let header = NcsdHeader::parse(data)?;
     let layout = header.layout(data.len())?;
-    let metadata = header.metadata(&layout);
-
-    let mut artifacts = Vec::with_capacity(layout.partitions.len() + 3);
-    artifacts.push(DecodedArtifact {
-      name: METADATA_NAME.to_owned(),
-      data: metadata.to_json()?,
-    });
-
-    let first_offset = usize::try_from(layout.first_offset)
-      .map_err(|_| CodecError::Message("NCSD card info region is impossibly large".to_owned()))?;
-    let card_info = data
-      .get(HEADER_SIZE..first_offset)
-      .ok_or_else(|| CodecError::Message("NCSD card info region is truncated".to_owned()))?;
-    artifacts.push(DecodedArtifact {
-      name: CARD_INFO_NAME.to_owned(),
-      data: card_info.to_vec(),
-    });
+    let mut artifacts = Vec::with_capacity(layout.partitions.len());
 
     for partition in &layout.partitions {
       let offset = usize::try_from(partition.offset)
@@ -196,15 +172,6 @@ impl Codec for N3dsCci {
       });
     }
 
-    let used_end = usize::try_from(layout.used_end)
-      .map_err(|_| CodecError::Message("NCSD partition layout is impossibly large".to_owned()))?;
-    if let Some(trailer) = data.get(used_end..).filter(|trailer| !trailer.is_empty()) {
-      artifacts.push(DecodedArtifact {
-        name: TRAILER_NAME.to_owned(),
-        data: trailer.to_vec(),
-      });
-    }
-
     Ok(artifacts)
   }
 
@@ -214,21 +181,22 @@ impl Codec for N3dsCci {
   )]
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
     trace!("Encoding Nintendo 3DS CCI image");
     let _args = N3dsCciCodecArgs::from_args(args)?;
 
-    let SortedArtifacts {
-      metadata,
-      card_info,
-      trailer,
-      partitions,
-    } = Self::sort_artifacts(artifacts)?;
-    let metadata = NcsdMetadata::from_json(metadata)?;
-    let entries = Self::ordered_partitions(&metadata, &partitions)?;
+    let header = NcsdHeader::parse(&pristine)?;
+    let layout = header.layout(pristine.len())?;
+    let mut metadata = header.metadata(&layout);
+    let card_info = pristine
+      .get(HEADER_SIZE..usize::try_from(layout.first_offset)?)
+      .ok_or_else(|| CodecError::Message("NCSD card info region is truncated".to_owned()))?;
+    let trailer = pristine.get(usize::try_from(layout.used_end)?..);
+    let partitions = Self::sort_artifacts(artifacts)?;
+    let entries = Self::ordered_partitions(&metadata.partitions, &partitions)?;
 
     let media_unit = media_unit_size(metadata.flags[FLAG_MEDIA_UNIT]).ok_or_else(|| {
       CodecError::Message(format!(
@@ -258,33 +226,14 @@ impl Codec for N3dsCci {
     // The final position is already known while building the table.
     let (table, used_end) = Self::partition_table(&entries, first_offset, media_unit)?;
 
-    let capacity = u64::from(metadata.image_size)
-      .checked_mul(media_unit)
-      .ok_or_else(|| {
-        CodecError::Message(format!(
-          "NCSD image size {} media units overflows a 64-bit size",
-          metadata.image_size
-        ))
-      })?;
-    if used_end > capacity {
-      return Err(CodecError::Message(format!(
-        "NCSD partitions would end at {used_end:#x}, past the declared image size of {capacity:#x}"
-      )));
-    }
-
-    // Keep trailing bytes verbatim; never silently extend the declared capacity.
     let trailer_len = u64::try_from(trailer.map_or(0usize, <[u8]>::len))
       .map_err(|_| CodecError::Message("NCSD trailing region is impossibly large".to_owned()))?;
     let image_len = used_end
       .checked_add(trailer_len)
       .ok_or_else(|| CodecError::Message("NCSD image length overflows a 64-bit size".to_owned()))?;
-    if image_len > capacity {
-      return Err(CodecError::Message(format!(
-        "NCSD image would be {image_len:#x} bytes, past the declared image size of {capacity:#x}: \
-         the {trailer_len:#x}-byte trailing region no longer fits. Raise image_size in \
-         {METADATA_NAME} to rebuild this layout"
-      )));
-    }
+    metadata.image_size = metadata
+      .image_size
+      .max(u32::try_from(image_len.div_ceil(media_unit))?);
 
     let header = Self::header_bytes(&metadata, &table)?;
 
@@ -513,69 +462,34 @@ impl NcsdHeader {
   }
 }
 
-struct SortedArtifacts<'a> {
-  metadata: &'a [u8],
-  card_info: &'a [u8],
-  trailer: Option<&'a [u8]>,
-  partitions: BTreeMap<usize, &'a [u8]>,
-}
-
 impl N3dsCci {
-  fn sort_artifacts(artifacts: &[DecodedArtifact]) -> Result<SortedArtifacts<'_>, CodecError> {
-    let mut metadata = None;
-    let mut card_info = None;
-    let mut trailer = None;
+  fn sort_artifacts(artifacts: &[DecodedArtifact]) -> Result<BTreeMap<usize, &[u8]>, CodecError> {
     let mut partitions: BTreeMap<usize, &[u8]> = BTreeMap::new();
 
     for artifact in artifacts {
       let bytes = artifact.data.as_slice();
-      match artifact.name.as_str() {
-        METADATA_NAME => {
-          if metadata.replace(bytes).is_some() {
+      match partition_index(&artifact.name) {
+        Some(index) if index < PARTITION_COUNT => {
+          if partitions.insert(index, bytes).is_some() {
             return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
           }
         }
-        CARD_INFO_NAME => {
-          if card_info.replace(bytes).is_some() {
-            return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
-          }
+        _ => {
+          return Err(CodecError::Message(format!(
+            "Unexpected artifact: {}",
+            artifact.name
+          )));
         }
-        TRAILER_NAME => {
-          if trailer.replace(bytes).is_some() {
-            return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
-          }
-        }
-        name => match partition_index(name) {
-          Some(index) if index < PARTITION_COUNT => {
-            if partitions.insert(index, bytes).is_some() {
-              return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
-            }
-          }
-          _ => return Err(CodecError::Message(format!("Unexpected artifact: {name}"))),
-        },
       }
     }
-
-    let metadata = metadata.ok_or_else(|| {
-      CodecError::Message(format!("Expected a {METADATA_NAME} artifact, found none"))
-    })?;
-    let card_info = card_info.ok_or_else(|| {
-      CodecError::Message(format!("Expected a {CARD_INFO_NAME} artifact, found none"))
-    })?;
-
-    Ok(SortedArtifacts {
-      metadata,
-      card_info,
-      trailer,
-      partitions,
-    })
+    Ok(partitions)
   }
 
   fn ordered_partitions<'a>(
-    metadata: &'a NcsdMetadata,
+    metadata: &'a [PartitionMetadata],
     partitions: &'a BTreeMap<usize, &'a [u8]>,
   ) -> Result<Vec<(&'a PartitionMetadata, &'a [u8])>, CodecError> {
-    let mut entries: Vec<&PartitionMetadata> = metadata.partitions.iter().collect();
+    let mut entries: Vec<&PartitionMetadata> = metadata.iter().collect();
     entries.sort_by_key(|entry| entry.index);
 
     for (position, entry) in entries.iter().enumerate() {
@@ -644,6 +558,12 @@ impl N3dsCci {
       if !running.is_multiple_of(media_unit) {
         return Err(CodecError::Message(format!(
           "NCSD partition {} starts at {running:#x}, off a {media_unit}-byte media unit boundary",
+          entry.index
+        )));
+      }
+      if size == 0 {
+        return Err(CodecError::Message(format!(
+          "NCSD partition {} cannot be empty",
           entry.index
         )));
       }

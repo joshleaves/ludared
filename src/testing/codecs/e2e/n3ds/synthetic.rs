@@ -9,8 +9,7 @@
 
 use crate::codecs::common::hash::sha256;
 use crate::codecs::nintendo::n3ds::container::ncch::testkit::build as build_ncch;
-use crate::codecs::nintendo::n3ds::internal::romfs::N3dsRomFs;
-use crate::codecs::{Codec, DecodedArtifact};
+use crate::codecs::nintendo::n3ds::internal::romfs::romfs_source;
 
 const CIA_HEADER_SIZE: usize = 0x2020;
 const SECTION_ALIGN: usize = 0x40;
@@ -72,50 +71,6 @@ pub(crate) fn exefs_source() -> Vec<u8> {
   }
   header.extend_from_slice(&body);
   header
-}
-
-fn romfs_artifacts() -> Vec<DecodedArtifact> {
-  let metadata = serde_json::json!({
-    "magic_id": 0x10000,
-    "master_hash_size": 0,
-    "optional_info_size": 0x5C,
-    "reserved_tail": "00000000",
-    "levels": [
-      {"logical_offset": 0, "hash_data_size": 0, "block_size_log2": 12, "reserved": 0},
-      {"logical_offset": 0, "hash_data_size": 0, "block_size_log2": 12, "reserved": 0},
-      {"logical_offset": 0, "hash_data_size": 0, "block_size_log2": 12, "reserved": 0}
-    ],
-    "dir_hash_buckets": 3,
-    "file_hash_buckets": 3,
-    "directories": [
-      {"parent": "", "name": "", "name_raw": null},
-      {"parent": "", "name": "data", "name_raw": null}
-    ],
-    "files": [
-      {"parent": "", "name": "hello.bin", "name_raw": null, "data_offset": 0, "size": 8},
-      {"parent": "data", "name": "empty", "name_raw": null, "data_offset": 0, "size": 0}
-    ]
-  });
-  vec![
-    DecodedArtifact {
-      name: "RomFS.json".to_owned(),
-      data: serde_json::to_vec_pretty(&metadata).unwrap(),
-    },
-    DecodedArtifact {
-      name: "files/hello.bin".to_owned(),
-      data: b"syntheti".to_vec(),
-    },
-    DecodedArtifact {
-      name: "files/data/empty".to_owned(),
-      data: Vec::new(),
-    },
-  ]
-}
-
-pub(crate) fn romfs_source() -> Vec<u8> {
-  N3dsRomFs
-    .encode(Vec::new(), &romfs_artifacts(), None)
-    .unwrap()
 }
 
 fn build_tmd(content: &[u8]) -> Vec<u8> {

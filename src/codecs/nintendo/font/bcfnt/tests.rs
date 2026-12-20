@@ -5,11 +5,36 @@
 
 //! Tests for the Nintendo 3DS BCFNT codec.
 
-use super::metadata::{
-  BcfntMetadata, ByteOrder, CmapMetadata, CwdhMetadata, TextureFormat, decode_hex,
-};
+use super::metadata::{ByteOrder, CmapMetadata, TextureFormat};
 use super::texture::{decode_sheet, encode_sheet, png_to_sheet, sheet_size, sheet_to_png};
 use super::*;
+
+fn font(data: &[u8]) -> Font<'_> {
+  N3dsBcfnt::parse(data, None, None).unwrap()
+}
+
+#[test]
+fn public_codec_exposes_only_textures_and_rebuilds_from_pristine() {
+  let artifacts = N3dsBcfnt.decode(SOURCE, None).unwrap();
+  assert_eq!(
+    artifacts
+      .iter()
+      .map(|a| a.name.as_str())
+      .collect::<Vec<_>>(),
+    ["texture0.png"]
+  );
+  assert_eq!(
+    N3dsBcfnt.encode(SOURCE.to_vec(), &artifacts, None).unwrap(),
+    SOURCE
+  );
+  assert!(N3dsBcfnt.encode(SOURCE.to_vec(), &[], None).is_err());
+  let mut extra = artifacts;
+  extra.push(DecodedArtifact {
+    name: "texture1.png".into(),
+    data: vec![],
+  });
+  assert!(N3dsBcfnt.encode(SOURCE.to_vec(), &extra, None).is_err());
+}
 
 const SOURCE: &[u8] = include_bytes!(concat!(
   env!("CARGO_MANIFEST_DIR"),
@@ -46,11 +71,6 @@ fn artifact_mut<'a>(artifacts: &'a mut [DecodedArtifact], name: &str) -> &'a mut
     .unwrap_or_else(|| panic!("expected a {name} artifact"))
 }
 
-fn metadata(artifacts: &[DecodedArtifact]) -> BcfntMetadata {
-  BcfntMetadata::from_json(&artifact(artifacts, metadata::METADATA_NAME).data)
-    .expect("BCFNT metadata should parse")
-}
-
 #[test]
 fn detects_the_fixture_as_a_bcfnt_font() {
   assert_eq!(
@@ -67,7 +87,7 @@ fn detects_the_fixture_as_a_bcfnt_font() {
 fn rebuilds_the_committed_fixture_byte_for_byte() {
   let artifacts = decode();
   let rebuilt = N3dsBcfnt
-    .encode(Vec::new(), &artifacts, None)
+    .encode(SOURCE.to_vec(), &artifacts, None)
     .expect("the fixture should encode");
 
   assert_eq!(rebuilt, SOURCE);
@@ -81,17 +101,9 @@ fn exposes_the_font_sections_and_texture() {
     .map(|artifact| artifact.name.as_str())
     .collect();
 
-  assert_eq!(
-    names,
-    [
-      metadata::METADATA_NAME,
-      metadata::CWDH_NAME,
-      metadata::CMAP_NAME,
-      "texture0.png",
-    ]
-  );
+  assert_eq!(names, ["texture0.png",]);
 
-  let metadata = metadata(&artifacts);
+  let metadata = font(SOURCE).metadata;
   assert_eq!(metadata.magic, FontMagic::Cfnt);
   assert_eq!(metadata.byte_order, ByteOrder::Little);
   assert_eq!(metadata.version, VERSION);
@@ -103,14 +115,14 @@ fn exposes_the_font_sections_and_texture() {
   assert_eq!(metadata.texture.height, 8);
   assert_eq!(sheet_size(metadata.texture.format, 8, 8).unwrap(), 256);
 
-  let cwdh = CwdhMetadata::from_json(&artifact(&artifacts, metadata::CWDH_NAME).data).unwrap();
+  let cwdh = font(SOURCE).cwdh;
   assert_eq!(cwdh.sections.len(), 1);
   assert_eq!(cwdh.sections[0].start, 0);
   assert_eq!(cwdh.sections[0].end, 2);
   assert_eq!(cwdh.sections[0].entries.len(), 3);
   assert_eq!(cwdh.sections[0].entries[1].char_width, 6);
 
-  let cmap = CmapMetadata::from_json(&artifact(&artifacts, metadata::CMAP_NAME).data).unwrap();
+  let cmap = font(SOURCE).cmap;
   match &cmap.sections[0] {
     CmapSection::Scan {
       start,
@@ -134,7 +146,7 @@ fn exposes_the_font_sections_and_texture() {
 
   // Sheets begin directly after the fixed headers: the TGLP header ends at
   // 0x54, so a canonical font needs no gap bytes.
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap();
+  let rebuilt = N3dsBcfnt.encode(SOURCE.to_vec(), &artifacts, None).unwrap();
   assert_eq!(
     read_u32(&rebuilt, 0x34 + 0x1C, ByteOrder::Little).unwrap(),
     0x54
@@ -147,30 +159,14 @@ fn exposes_the_font_sections_and_texture() {
 
 #[test]
 fn changes_a_character_width_and_a_mapping() {
-  let mut artifacts = decode();
-
-  {
-    let artifact = artifact_mut(&mut artifacts, metadata::CWDH_NAME);
-    let mut cwdh = CwdhMetadata::from_json(&artifact.data).unwrap();
-    cwdh.sections[0].entries[1].char_width = 42;
-    artifact.data = cwdh.to_json().unwrap();
+  let mut source = font(SOURCE);
+  source.cwdh.sections[0].entries[1].char_width = 42;
+  match &mut source.cmap.sections[0] {
+    CmapSection::Scan { entries, .. } => entries[1].glyph = 2,
+    other => panic!("expected a scan CMAP, found {other:?}"),
   }
-
-  {
-    let artifact = artifact_mut(&mut artifacts, metadata::CMAP_NAME);
-    let mut cmap = CmapMetadata::from_json(&artifact.data).unwrap();
-    match &mut cmap.sections[0] {
-      CmapSection::Scan { entries, .. } => entries[1].glyph = 2,
-      other => panic!("expected a scan CMAP, found {other:?}"),
-    }
-    artifact.data = cmap.to_json().unwrap();
-  }
-
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap();
-  let decoded = N3dsBcfnt.decode(&rebuilt, None).unwrap();
-  let cwdh = CwdhMetadata::from_json(&artifact(&decoded, metadata::CWDH_NAME).data).unwrap();
-  let cmap = CmapMetadata::from_json(&artifact(&decoded, metadata::CMAP_NAME).data).unwrap();
-
+  let rebuilt = N3dsBcfnt::rebuild(source, &decode()).unwrap();
+  let Font { cwdh, cmap, .. } = font(&rebuilt);
   assert_eq!(cwdh.sections[0].entries[1].char_width, 42);
   match &cmap.sections[0] {
     CmapSection::Scan { entries, .. } => assert_eq!(entries[1].glyph, 2),
@@ -190,9 +186,9 @@ fn rebuilds_a_changed_texture_png() {
   let png = sheet_to_png(&sheet).unwrap();
   artifact_mut(&mut artifacts, "texture0.png").data = png;
 
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap();
+  let rebuilt = N3dsBcfnt.encode(SOURCE.to_vec(), &artifacts, None).unwrap();
   let decoded = N3dsBcfnt.decode(&rebuilt, None).unwrap();
-  let metadata = metadata(&decoded);
+  let metadata = font(&rebuilt).metadata;
   let png = &artifact(&decoded, "texture0.png").data;
   let sheet = png_to_sheet(png, metadata.texture.width, metadata.texture.height).unwrap();
 
@@ -201,21 +197,15 @@ fn rebuilds_a_changed_texture_png() {
 
 #[test]
 fn round_trips_a_big_endian_rebuild() {
-  let mut artifacts = decode();
-  {
-    let artifact = artifact_mut(&mut artifacts, metadata::METADATA_NAME);
-    let mut metadata = BcfntMetadata::from_json(&artifact.data).unwrap();
-    metadata.byte_order = ByteOrder::Big;
-    artifact.data = metadata.to_json().unwrap();
-  }
-
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap();
+  let mut source = font(SOURCE);
+  source.metadata.byte_order = ByteOrder::Big;
+  let rebuilt = N3dsBcfnt::rebuild(source, &decode()).unwrap();
   assert_eq!(&rebuilt[4..6], &[0xFE, 0xFF]);
 
   let decoded = N3dsBcfnt.decode(&rebuilt, None).unwrap();
-  assert_eq!(metadata(&decoded).byte_order, ByteOrder::Big);
+  assert_eq!(font(&rebuilt).metadata.byte_order, ByteOrder::Big);
 
-  let again = N3dsBcfnt.encode(Vec::new(), &decoded, None).unwrap();
+  let again = N3dsBcfnt.encode(rebuilt.clone(), &decoded, None).unwrap();
   assert_eq!(again, rebuilt);
 }
 
@@ -231,7 +221,9 @@ fn rejects_missing_and_unexpected_artifacts() {
     name: "texture1.png".to_owned(),
     data: png.data,
   });
-  let error = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap_err();
+  let error = N3dsBcfnt
+    .encode(SOURCE.to_vec(), &artifacts, None)
+    .unwrap_err();
   assert!(error.to_string().contains("texture0.png"), "{error}");
 
   let mut artifacts = decode();
@@ -239,7 +231,9 @@ fn rejects_missing_and_unexpected_artifacts() {
     name: "surprise.bin".to_owned(),
     data: Vec::new(),
   });
-  let error = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap_err();
+  let error = N3dsBcfnt
+    .encode(SOURCE.to_vec(), &artifacts, None)
+    .unwrap_err();
   assert!(error.to_string().contains("Unexpected artifact"), "{error}");
 }
 
@@ -251,12 +245,12 @@ fn preserves_a_padded_tglp_layout_byte_for_byte() {
   assert_eq!(padded.len(), canonical.len());
   for (padded, canonical) in padded.iter().zip(&canonical) {
     assert_eq!(padded.name, canonical.name);
-    if padded.name != metadata::METADATA_NAME {
-      assert_eq!(padded.data, canonical.data, "{}", padded.name);
-    }
+    assert_eq!(padded.data, canonical.data, "{}", padded.name);
   }
 
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &padded, None).unwrap();
+  let rebuilt = N3dsBcfnt
+    .encode(PADDED_SOURCE.to_vec(), &padded, None)
+    .unwrap();
   assert_eq!(rebuilt, PADDED_SOURCE);
 }
 
@@ -269,7 +263,9 @@ fn keeps_multiple_sheets_contiguous_and_relocates_later_sections() {
     data: png,
   });
 
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap();
+  let mut source = font(SOURCE);
+  source.sheet_count = artifacts.len();
+  let rebuilt = N3dsBcfnt::rebuild(source, &artifacts).unwrap();
 
   assert_eq!(
     read_u32(&rebuilt, 0x34 + 0x10, ByteOrder::Little).unwrap(),
@@ -297,9 +293,6 @@ fn keeps_multiple_sheets_contiguous_and_relocates_later_sections() {
   assert_eq!(
     names,
     [
-      metadata::METADATA_NAME,
-      metadata::CWDH_NAME,
-      metadata::CMAP_NAME,
       "texture0.png",
       "texture1.png",
     ]
@@ -333,12 +326,19 @@ fn preserves_tglp_gap_and_file_trailer_bytes() {
   source[0x0C..0x10].copy_from_slice(&file_size.to_le_bytes());
 
   let artifacts = N3dsBcfnt.decode(&source, None).unwrap();
-  let metadata = metadata(&artifacts);
-  let expected_gap = "a5".repeat(0x2C);
-  assert_eq!(metadata.tglp_gap.as_deref(), Some(expected_gap.as_str()));
-  assert_eq!(metadata.file_trailer.as_deref(), Some("deadbeef"));
+  let metadata = font(&source).metadata;
+  assert_eq!(metadata.tglp_gap, [0xA5; 0x2C]);
+  assert_eq!(
+    metadata.file_trailer,
+    [
+      0xde,
+      0xad,
+      0xbe,
+      0xef
+    ]
+  );
 
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap();
+  let rebuilt = N3dsBcfnt.encode(source.clone(), &artifacts, None).unwrap();
   assert_eq!(rebuilt, source);
   assert_eq!(&rebuilt[0x54..sheet_data_offset], &[0xA5; 0x2C]);
 
@@ -382,10 +382,18 @@ fn preserves_bytes_after_the_texture_sheets_inside_tglp() {
   source[0x0C..0x10].copy_from_slice(&file_size.to_le_bytes());
 
   let artifacts = N3dsBcfnt.decode(&source, None).unwrap();
-  let metadata = metadata(&artifacts);
-  assert_eq!(metadata.tglp_trailing.as_deref(), Some("cafebabe"));
+  let metadata = font(&source).metadata;
   assert_eq!(
-    N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap(),
+    metadata.tglp_trailing,
+    [
+      0xca,
+      0xfe,
+      0xba,
+      0xbe
+    ]
+  );
+  assert_eq!(
+    N3dsBcfnt.encode(source.clone(), &artifacts, None).unwrap(),
     source
   );
 }
@@ -482,10 +490,10 @@ fn round_trips_a_big_endian_cfnu_file() {
     source[offset..offset + 2].reverse();
   }
   let artifacts = N3dsBcfnt.decode(&source, None).unwrap();
-  assert_eq!(metadata(&artifacts).magic, FontMagic::Cfnu);
-  assert_eq!(metadata(&artifacts).byte_order, ByteOrder::Big);
+  assert_eq!(font(&source).metadata.magic, FontMagic::Cfnu);
+  assert_eq!(font(&source).metadata.byte_order, ByteOrder::Big);
   assert_eq!(
-    N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap(),
+    N3dsBcfnt.encode(source.clone(), &artifacts, None).unwrap(),
     source
   );
 }
@@ -504,7 +512,9 @@ fn rejects_a_png_with_the_wrong_dimensions() {
     artifact_mut(&mut artifacts, "texture0.png").data = sheet_to_png(&smaller).unwrap();
   }
 
-  let error = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap_err();
+  let error = N3dsBcfnt
+    .encode(SOURCE.to_vec(), &artifacts, None)
+    .unwrap_err();
   assert!(error.to_string().contains("4x4"), "{error}");
 }
 
@@ -516,7 +526,9 @@ fn rejects_a_raw_copy_alongside_a_png() {
     data: vec![0; 256],
   });
 
-  let error = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap_err();
+  let error = N3dsBcfnt
+    .encode(SOURCE.to_vec(), &artifacts, None)
+    .unwrap_err();
   assert!(error.to_string().contains("Duplicate artifact"), "{error}");
 }
 
@@ -827,19 +839,16 @@ fn rebuilds_an_etc1_font_from_its_png_artifact() {
     .iter()
     .map(|artifact| artifact.name.as_str())
     .collect();
+  assert_eq!(names, ["texture0.png",]);
   assert_eq!(
-    names,
-    [
-      metadata::METADATA_NAME,
-      metadata::CWDH_NAME,
-      metadata::CMAP_NAME,
-      "texture0.png",
-    ]
+    font(ETC1_SOURCE).metadata.texture.format,
+    TextureFormat::Etc1
   );
-  assert_eq!(metadata(&artifacts).texture.format, TextureFormat::Etc1);
 
   let before = png_to_sheet(&artifact(&artifacts, "texture0.png").data, 8, 8).unwrap();
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap();
+  let rebuilt = N3dsBcfnt
+    .encode(ETC1_SOURCE.to_vec(), &artifacts, None)
+    .unwrap();
   let decoded = N3dsBcfnt.decode(&rebuilt, None).unwrap();
   let after = png_to_sheet(&artifact(&decoded, "texture0.png").data, 8, 8).unwrap();
 
@@ -858,7 +867,7 @@ fn rebuilds_an_etc1_font_from_its_png_artifact() {
 
 #[test]
 fn round_trips_direct_and_table_cmaps() {
-  let mut artifacts = decode();
+  let artifacts = decode();
   let cmap = CmapMetadata {
     sections: vec![
       CmapSection::Direct {
@@ -866,23 +875,21 @@ fn round_trips_direct_and_table_cmaps() {
         end: 0x22,
         unknown: 1,
         index_offset: 5,
-        padding: String::new(),
+        padding: Vec::new(),
       },
       CmapSection::Table {
         start: 0x30,
         end: 0x32,
         unknown: 2,
         index_table: vec![0, 1, 0xFFFF],
-        padding: "cc".to_owned(),
+        padding: vec![0xcc],
       },
     ],
   };
-  artifact_mut(&mut artifacts, metadata::CMAP_NAME).data = cmap.to_json().unwrap();
-
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap();
-  let decoded = N3dsBcfnt.decode(&rebuilt, None).unwrap();
-  let cmap = CmapMetadata::from_json(&artifact(&decoded, metadata::CMAP_NAME).data).unwrap();
-
+  let mut source = font(SOURCE);
+  source.cmap = cmap;
+  let rebuilt = N3dsBcfnt::rebuild(source, &artifacts).unwrap();
+  let cmap = font(&rebuilt).cmap;
   assert_eq!(cmap.sections.len(), 2);
   match &cmap.sections[0] {
     CmapSection::Direct {
@@ -906,7 +913,7 @@ fn round_trips_direct_and_table_cmaps() {
     } => {
       assert_eq!((*start, *end, *unknown), (0x30, 0x32, 2));
       assert_eq!(index_table, &[0, 1, 0xFFFF]);
-      assert_eq!(padding, "cc");
+      assert_eq!(padding, &[0xcc]);
     }
     other => panic!("expected a table CMAP, found {other:?}"),
   }
@@ -914,24 +921,54 @@ fn round_trips_direct_and_table_cmaps() {
 
 #[test]
 fn preserves_the_cmap_padding_and_unknown_bytes() {
-  let mut artifacts = decode();
-  {
-    let artifact = artifact_mut(&mut artifacts, metadata::CMAP_NAME);
-    let mut cmap = CmapMetadata::from_json(&artifact.data).unwrap();
-    let section = cmap.sections.remove(0);
-    let section = with_cmap_padding(section, "aabb".to_owned());
-    cmap.sections.push(section);
-    artifact.data = cmap.to_json().unwrap();
-  }
+  let mut source = font(SOURCE);
+  let section = source.cmap.sections.remove(0);
+  source
+    .cmap
+    .sections
+    .push(with_cmap_padding(section, vec![0xaa, 0xbb]));
+  let rebuilt = N3dsBcfnt::rebuild(source, &decode()).unwrap();
+  let cmap = font(&rebuilt).cmap;
 
-  let rebuilt = N3dsBcfnt.encode(Vec::new(), &artifacts, None).unwrap();
-  let decoded = N3dsBcfnt.decode(&rebuilt, None).unwrap();
-  let cmap = CmapMetadata::from_json(&artifact(&decoded, metadata::CMAP_NAME).data).unwrap();
-
-  assert_eq!(cmap.sections[0].padding(), "aabb");
   assert_eq!(cmap.sections[0].start(), 0x20);
-  assert_eq!(
-    decode_hex("padding", cmap.sections[0].padding()).unwrap(),
-    [0xAA, 0xBB]
-  );
+  assert_eq!(cmap.sections[0].padding(), [0xAA, 0xBB]);
+}
+
+#[test]
+fn preserves_unchanged_etc_sheets_when_another_sheet_changes() {
+  let mut full = N3dsBcfnt.decode(ETC1_SOURCE, None).unwrap();
+  full.push(DecodedArtifact {
+    name: "texture1.png".into(),
+    data: full[0].data.clone(),
+  });
+  for (format, alpha_bytes) in [
+    (TextureFormat::Etc1, 0),
+    (TextureFormat::Etc1A4, 8),
+  ] {
+    let mut original = font(ETC1_SOURCE);
+    original.metadata.texture.format = format;
+    original.sheet_count = full.len();
+    original.original_sheets = &[];
+    let mut source = N3dsBcfnt::rebuild(original, &full).unwrap();
+    // This valid ETC1 color block changes eight pixels if recompressed.
+    let first = 0x54;
+    let size = sheet_size(format, 8, 8).unwrap();
+    source[first + alpha_bytes] = 0xa5;
+    source[first + alpha_bytes + 4] = 0x08;
+    let mut files = N3dsBcfnt.decode(&source, None).unwrap();
+    assert_eq!(
+      N3dsBcfnt.encode(source.clone(), &files, None).unwrap(),
+      source
+    );
+    let mut sheet = png_to_sheet(&files[1].data, 8, 8).unwrap();
+    sheet.pixels.fill([0, 0, 0, 255]);
+    files[1].data = sheet_to_png(&sheet).unwrap();
+    let rebuilt = N3dsBcfnt.encode(source.clone(), &files, None).unwrap();
+    let second = first + size;
+    assert_eq!(&rebuilt[first..second], &source[first..second]);
+    assert_ne!(
+      &rebuilt[second..second + size],
+      &source[second..second + size]
+    );
+  }
 }

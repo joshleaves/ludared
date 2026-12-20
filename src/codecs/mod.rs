@@ -72,7 +72,8 @@ impl std::fmt::Display for CodecHandlingConfidence {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CodecKind {
-  /// Reconstructs the complete input without requiring its original bytes.
+  /// Reconstructs the complete input from its artifacts and the pristine
+  /// parent.
   Rebuild,
 
   /// Modifies the current input while preserving unmodified regions.
@@ -106,7 +107,7 @@ pub struct DecodedArtifact {
 /// # Round-tripping
 ///
 /// For a Rebuild codec:
-/// `encode(&[], &decode(x), args) == x`
+/// `encode(x, &decode(x), args) == x`
 ///
 /// For a Patch codec:
 /// `encode(&x, &decode(x), args) == x`
@@ -165,8 +166,9 @@ pub trait Codec: Send + Sync {
 
   /// Reconstructs the parent artifact from decoded artifacts.
   ///
-  /// For `Rebuild` codecs, `original` is empty and the result is built
-  /// entirely from `artifacts`.
+  /// For `Rebuild` codecs, `original` contains the pristine parent bytes.
+  /// The result is built from `artifacts`, using `original` for layout and
+  /// to preserve opaque or unedited regions.
   ///
   /// For `Patch` codecs, `original` contains the current parent bytes.
   /// The codec modifies and returns this buffer, preserving bytes outside

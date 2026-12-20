@@ -3,10 +3,8 @@
 //! This codec operates on the *cooked* payload stream produced by the outer
 //! CD-ROM Mode 2 XA / ISO 9660 codecs, NOT on raw 2352-byte CD sectors.
 //!
-//! Outputs, in order:
-//!   layout.bin  - one byte per sector: 0=padding, 1=Form1 video, 2=Form2 audio
-//!   video.str   - concatenated 2048-byte Form1 STR video sectors
-//!   audio.xa    - concatenated 2324-byte Form2 XA audio sector payloads
+//! Outputs video.str and audio.xa. The original sector layout comes from the
+//! pristine during rebuilding.
 //! Padding sectors are assumed to contain 0x00 and are regenerated as zeros
 //! during encoding; they do not produce a separate artifact.
 //!
@@ -16,8 +14,8 @@
 //! sectors are Form2 audio. It rejects ambiguous/truncated inputs rather than
 //! silently generating a misleading layout. It is NOT a generic STR parser.
 //!
-//! Rebuilding uses the three artifacts and zero-fills padding sectors. Sector
-//! counts are fixed by layout.bin; modifying a stream must preserve its number
+//! Rebuilding uses the two payload artifacts and zero-fills padding sectors. Sector
+//! counts are fixed by the pristine layout; modifying a stream must preserve its number
 //! of sectors. Changes to the outer XA sector subheaders are outside this
 //! codec's scope.
 
@@ -47,7 +45,6 @@ sectors and 2324-byte Form2 audio sectors, as emitted by the outer CD-ROM codec.
 This is NOT a raw 2352-byte STR file.
 
 Artifacts:
-  layout.bin   one u8 per original sector: 0=padding, 1=video, 2=audio
   video.str    all 2048-byte video sectors in original order
   audio.xa     all 2324-byte audio payloads in original order
 
@@ -59,9 +56,8 @@ XA subheaders were removed by the outer codec, this cannot distinguish every
 possible Form1 payload from Form2 audio. Do not apply to arbitrary STR files
 without verifying their conventions.
 
-The layout is an internal Ludared binary format, not a Sony standard. Encoding
-requires exact sector-aligned stream lengths matching the layout; it does not
-reflow sectors or modify the outer .STR.XA metadata. No arguments.
+Encoding uses the pristine sector interleaving and requires matching sector
+counts; it does not reflow sectors or modify the outer XA subheaders. No arguments.
 "#;
 
 fn error(message: impl Into<String>) -> CodecError {
@@ -76,10 +72,8 @@ fn is_padding(data: &[u8]) -> bool {
   data.len() >= VIDEO_SIZE && data[..VIDEO_SIZE].iter().all(|&b| b == 0)
 }
 
-fn split(data: &[u8]) -> Result<Vec<DecodedArtifact>, CodecError> {
+fn layout(data: &[u8]) -> Result<Vec<u8>, CodecError> {
   let mut layout = Vec::new();
-  let mut video = Vec::new();
-  let mut audio = Vec::new();
   let mut offset = 0usize;
 
   while offset < data.len() {
@@ -97,13 +91,6 @@ fn split(data: &[u8]) -> Result<Vec<DecodedArtifact>, CodecError> {
       )));
     };
 
-    let sector = &rest[..size];
-    match kind {
-      VIDEO => video.extend_from_slice(sector),
-      AUDIO => audio.extend_from_slice(sector),
-      PADDING => {}
-      _ => unreachable!(),
-    }
     layout.push(kind);
     offset += size;
   }
@@ -114,11 +101,28 @@ fn split(data: &[u8]) -> Result<Vec<DecodedArtifact>, CodecError> {
     ));
   }
 
+  Ok(layout)
+}
+
+fn split(data: &[u8]) -> Result<Vec<DecodedArtifact>, CodecError> {
+  let mut video = Vec::new();
+  let mut audio = Vec::new();
+  let mut rest = data;
+  for kind in layout(data)? {
+    let size = if kind == AUDIO {
+      AUDIO_SIZE
+    } else {
+      VIDEO_SIZE
+    };
+    let (sector, tail) = rest.split_at(size);
+    rest = tail;
+    match kind {
+      VIDEO => video.extend_from_slice(sector),
+      AUDIO => audio.extend_from_slice(sector),
+      _ => {}
+    }
+  }
   Ok(vec![
-    DecodedArtifact {
-      name: "layout.bin".into(),
-      data: layout,
-    },
     DecodedArtifact {
       name: "video.str".into(),
       data: video,
@@ -130,10 +134,10 @@ fn split(data: &[u8]) -> Result<Vec<DecodedArtifact>, CodecError> {
   ])
 }
 
-fn join(artifacts: &[DecodedArtifact]) -> Result<Vec<u8>, CodecError> {
-  if artifacts.len() != 3 {
+fn join(mut pristine: Vec<u8>, artifacts: &[DecodedArtifact]) -> Result<Vec<u8>, CodecError> {
+  if artifacts.len() != 2 {
     return Err(error(format!(
-      "Expected exactly three STR/XA artifacts, got {}",
+      "Expected exactly two STR/XA artifacts, got {}",
       artifacts.len()
     )));
   }
@@ -149,7 +153,7 @@ fn join(artifacts: &[DecodedArtifact]) -> Result<Vec<u8>, CodecError> {
     Ok(&artifact.data)
   };
 
-  let layout = get("layout.bin")?;
+  let layout = layout(&pristine)?;
   let video = get("video.str")?;
   let audio = get("audio.xa")?;
 
@@ -170,43 +174,31 @@ fn join(artifacts: &[DecodedArtifact]) -> Result<Vec<u8>, CodecError> {
       .ok_or_else(|| error("Sector count overflow"))?;
     if actual != expected {
       return Err(error(format!(
-        "{name}: expected {expected} bytes from layout.bin, got {actual}"
+        "{name}: expected {expected} bytes from pristine, got {actual}"
       )));
     }
   }
 
-  let padding_size = counts[0]
-    .checked_mul(VIDEO_SIZE)
-    .ok_or_else(|| error("Sector count overflow"))?;
-  let capacity = padding_size
-    .checked_add(video.len())
-    .and_then(|size| size.checked_add(audio.len()))
-    .ok_or_else(|| error("Output size overflow"))?;
-  let mut result = Vec::with_capacity(capacity);
-  let mut offsets = [0usize; 3];
-  let streams = [
-    &[][..],
-    video,
-    audio,
-  ];
-  let sizes = [
-    0,
-    VIDEO_SIZE,
-    AUDIO_SIZE,
-  ];
-
-  for &kind in layout {
-    let index = kind as usize; // validated above
-    if index == PADDING as usize {
-      result.resize(result.len() + VIDEO_SIZE, 0);
-      continue;
-    }
-    let start = offsets[index];
-    let end = start + sizes[index];
-    result.extend_from_slice(&streams[index][start..end]);
-    offsets[index] = end;
+  let mut video = video;
+  let mut audio = audio;
+  let mut target = pristine.as_mut_slice();
+  for kind in layout {
+    let size = if kind == AUDIO {
+      AUDIO_SIZE
+    } else {
+      VIDEO_SIZE
+    };
+    let (sector, tail) = target.split_at_mut(size);
+    target = tail;
+    let stream = match kind {
+      VIDEO => &mut video,
+      AUDIO => &mut audio,
+      _ => continue,
+    };
+    sector.copy_from_slice(&stream[..size]);
+    *stream = &stream[size..];
   }
-  Ok(result)
+  Ok(pristine)
 }
 
 impl Codec for StrXa {
@@ -227,7 +219,7 @@ impl Codec for StrXa {
   }
 
   fn can_handle(&self, data: &[u8]) -> Result<CodecHandlingConfidence, CodecError> {
-    if data.starts_with(&MAGIC) && split(data).is_ok() {
+    if data.starts_with(&MAGIC) && layout(data).is_ok() {
       Ok(CodecHandlingConfidence::Certain)
     } else {
       Ok(CodecHandlingConfidence::No)
@@ -244,11 +236,11 @@ impl Codec for StrXa {
 
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     _: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
-    join(artifacts)
+    join(pristine, artifacts)
   }
 }
 
@@ -268,37 +260,44 @@ mod tests {
   }
 
   #[test]
-  fn round_trip() {
+  fn detects_sector_order() {
+    assert_eq!(layout(&sample()).unwrap(), [1, 2, 0, 1]);
+  }
+
+  #[test]
+  fn public_codec_uses_pristine_layout() {
     let source = sample();
-    let artifacts = split(&source).unwrap();
-    assert_eq!(artifacts.len(), 3);
+    let artifacts = StrXa.decode(&source, None).unwrap();
     assert_eq!(
       artifacts
         .iter()
         .map(|artifact| artifact.name.as_str())
         .collect::<Vec<_>>(),
       [
-        "layout.bin",
         "video.str",
         "audio.xa"
       ]
     );
-    assert_eq!(artifacts[0].data, [1, 2, 0, 1]);
-    assert_eq!(join(&artifacts).unwrap(), source);
+    assert_eq!(
+      StrXa.encode(source.clone(), &artifacts, None).unwrap(),
+      source
+    );
   }
 
   #[test]
   fn refuses_modified_sector_counts() {
     let mut artifacts = split(&sample()).unwrap();
     artifacts[1].data.pop();
-    assert!(join(&artifacts).is_err());
+    assert!(join(sample(), &artifacts).is_err());
   }
 
   #[test]
-  fn refuses_unknown_layout_value() {
+  fn preserves_padding_when_replacing_audio() {
     let mut artifacts = split(&sample()).unwrap();
-    artifacts[0].data[0] = 3;
-    assert!(join(&artifacts).is_err());
+    artifacts[1].data.fill(0x71);
+    let mut expected = sample();
+    expected[VIDEO_SIZE..VIDEO_SIZE + AUDIO_SIZE].fill(0x71);
+    assert_eq!(join(sample(), &artifacts).unwrap(), expected);
   }
 
   #[test]

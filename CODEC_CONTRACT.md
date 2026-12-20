@@ -20,8 +20,10 @@ checked against the pipeline before being treated as implemented guarantees.
 
 There are two codec kinds:
 
-- **Rebuild:** constructs the complete parent artifact from its outputs.
-  `encode` receives an empty input buffer (`Vec::new()`).
+- **Rebuild:** constructs the parent artifact from its outputs and the
+  pristine parent. `encode` receives the pristine parent bytes in `original`.
+  Decode exposes contained files or useful payloads; reconstruction metadata
+  comes from the pristine parent, and dependent fields follow edited contents.
 - **Patch:** modifies an existing parent artifact. `encode` receives ownership
   of the current parent buffer and returns the modified buffer.
 
@@ -29,7 +31,7 @@ For a given parent artifact, the manifest permits **one Rebuild or multiple
 Patches**, never a mixture. Multiple Patches are applied in manifest declaration
 order. A later Patch may overwrite bytes written by an earlier Patch.
 
-`encode` deliberately accepts an owned `Vec<u8>`: a Patch can modify and return
+`encode` deliberately accepts an owned `Vec<u8>`: the codec can modify and return
 that allocation without cloning the entire parent buffer.
 
 ## 3. Decode outputs
@@ -74,8 +76,8 @@ For a **lossless, reversible** codec, an unchanged decode/encode cycle must
 reproduce the original bytes exactly, including headers and otherwise
 uninterpreted data:
 
-- Rebuild: `encode(Vec::new(), decode(input, args), args) == input`.
-- Patch: `encode(input.to_vec(), decode(input, args), args) == input`.
+- Rebuild: `encode(input, decode(input, args), args) == input`.
+- Patch: `encode(input, decode(input, args), args) == input`.
 
 These are conceptual identities: the actual calls pass the ordered artifact
 sequence. The same `args` MUST be used for decoding and encoding. A codec

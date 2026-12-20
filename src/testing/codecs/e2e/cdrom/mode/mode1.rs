@@ -73,6 +73,7 @@ impl CodecE2E for Mode1E2E {
     std::iter::once(EncodeGoldenFixture {
       name: "four synthetic user sectors",
       artifacts: artifacts(),
+      pristine: SOURCE.to_vec(),
       args: None,
       expected_sha256: REBUILT_SHA256,
     })

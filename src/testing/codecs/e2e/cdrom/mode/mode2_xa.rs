@@ -21,44 +21,18 @@ const COOKED_SOURCE: &[u8] = include_bytes!(concat!(
   env!("CARGO_MANIFEST_DIR"),
   "/src/testing/fixtures/cdrom/mode2_xa_cooked.iso"
 ));
-const ISO9660_METADATA: &[u8] = include_bytes!(concat!(
-  env!("CARGO_MANIFEST_DIR"),
-  "/src/testing/fixtures/cdrom/mode2_xa_iso9660.json"
-));
 
 const RAW_ARGS: &str = r#"{"filesystem":"raw"}"#;
 const ISO9660_ARGS: &str = r#"{"filesystem":"iso9660"}"#;
 const REBUILT_SHA256: &str = "4d8baeb16c66cfb4df7994afe5047a546351a3877ac7b428352ca9b0fb9b4646";
 
-const RAW_ARTIFACTS: [(&str, usize, &str); 3] = [
-  (
-    "data.bin",
-    61_440,
-    "8659913b31c6fb3c3b47ba6b6a1f28e7a50a462dfc7bd7caed85f147a0198f33",
-  ),
-  (
-    "xa_data.bin",
-    280,
-    "cfc047774e814268cf177e172716d3a040e68abb3ee3b1d5ae7fe17c7c7bc932",
-  ),
-  (
-    "xa_subheaders.bin",
-    120,
-    "b21ccdbba33170681ab5670532b18036cc531a709527fda8e6419f35c3c71117",
-  ),
-];
+const RAW_ARTIFACTS: [(&str, usize, &str); 1] = [(
+  "data.bin",
+  61_716,
+  "dd7a0d9a7ddbf8bf28f50d94a32f6873eeeae6b5f93b0bcedc571bf3210e2c7d",
+)];
 
-const ISO9660_ARTIFACTS: [(&str, usize, &str); 7] = [
-  (
-    "XA.json",
-    71,
-    "fc3938de9ec230228efe615a6793ebbc73623863a54efb4c1e11c57758ef2513",
-  ),
-  (
-    "ISO9660.json",
-    4148,
-    "4025e86d7968d4e96f9496b43b46c6a46c6645b14feeeb57168fbcf8aea20618",
-  ),
+const ISO9660_ARTIFACTS: [(&str, usize, &str); 3] = [
   (
     "PLAIN.TXT",
     3000,
@@ -73,16 +47,6 @@ const ISO9660_ARTIFACTS: [(&str, usize, &str); 7] = [
     "XA/FORM2.BIN",
     2324,
     "0a60471b6924903e2a8f0e33d9dc156997b56579c2fb4f1f287abd7dc23fd467",
-  ),
-  (
-    "XA/FORM1.BIN.XA",
-    6,
-    "09ba661a81cb2e05f4cf9f66f7e49980d68e67f352be3d22d2c5630e8996bec4",
-  ),
-  (
-    "XA/FORM2.BIN.XA",
-    3,
-    "d68ac288c7f961c40703dcf301d84e713fe6e65bd6ccbbadffb27dd7093f2df2",
   ),
 ];
 
@@ -120,64 +84,17 @@ fn form1_file() -> Vec<u8> {
   (0usize..4096).map(|index| (index * 13 + 7) as u8).collect()
 }
 
-fn xa_metadata() -> Vec<u8> {
-  br#"{
-  "file_number": {
-    "XA/FORM1.BIN": 2,
-    "XA/FORM2.BIN": 3
-  }
-}"#
-    .to_vec()
-}
-
-fn raw_xa_data() -> Vec<u8> {
-  let mut data = Vec::with_capacity(280);
-  data.extend_from_slice(&29u32.to_le_bytes());
-  data.extend_from_slice(&form2_extra());
-  data
-}
-
-fn raw_subheaders() -> Vec<u8> {
-  let mut headers = vec![[0, 0, 0x08, 0]; 30];
-  for index in [
-    17, 19, 21, 23, 24, 26,
-  ] {
-    headers[index][2] = 0x89;
-  }
-  headers[16][2] = 0x09;
-  headers[27] = [2, 3, 0x08, 0];
-  headers[28] = [2, 3, 0x89, 0];
-  headers[29] = [3, 1, 0xA9, 0];
-  headers.into_iter().flatten().collect()
-}
-
 fn raw_artifacts() -> Vec<DecodedArtifact> {
-  vec![
-    DecodedArtifact {
-      name: "data.bin".to_owned(),
-      data: COOKED_SOURCE.to_vec(),
-    },
-    DecodedArtifact {
-      name: "xa_data.bin".to_owned(),
-      data: raw_xa_data(),
-    },
-    DecodedArtifact {
-      name: "xa_subheaders.bin".to_owned(),
-      data: raw_subheaders(),
-    },
-  ]
+  let mut data = COOKED_SOURCE.to_vec();
+  data.extend(form2_extra());
+  vec![DecodedArtifact {
+    name: "data.bin".into(),
+    data,
+  }]
 }
 
 fn iso9660_artifacts() -> Vec<DecodedArtifact> {
   vec![
-    DecodedArtifact {
-      name: "XA.json".to_owned(),
-      data: xa_metadata(),
-    },
-    DecodedArtifact {
-      name: "ISO9660.json".to_owned(),
-      data: ISO9660_METADATA.to_vec(),
-    },
     DecodedArtifact {
       name: "PLAIN.TXT".to_owned(),
       data: plain_data(),
@@ -189,21 +106,6 @@ fn iso9660_artifacts() -> Vec<DecodedArtifact> {
     DecodedArtifact {
       name: "XA/FORM2.BIN".to_owned(),
       data: form2_file(),
-    },
-    DecodedArtifact {
-      name: "XA/FORM1.BIN.XA".to_owned(),
-      data: vec![
-        3,
-        0x08,
-        0,
-        3,
-        0x89,
-        0,
-      ],
-    },
-    DecodedArtifact {
-      name: "XA/FORM2.BIN.XA".to_owned(),
-      data: vec![1, 0xA9, 0],
     },
   ]
 }
@@ -260,12 +162,14 @@ impl CodecE2E for Mode2XaE2E {
       EncodeGoldenFixture {
         name: "explicit raw data and XA sectors",
         artifacts: raw_artifacts(),
+        pristine: SOURCE.to_vec(),
         args: Some(RAW_ARGS),
         expected_sha256: REBUILT_SHA256,
       },
       EncodeGoldenFixture {
         name: "explicit ISO9660 files and XA metadata",
         artifacts: iso9660_artifacts(),
+        pristine: SOURCE.to_vec(),
         args: Some(ISO9660_ARGS),
         expected_sha256: REBUILT_SHA256,
       },

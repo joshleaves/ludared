@@ -19,37 +19,103 @@ use std::sync::atomic::Ordering;
 
 use super::metadata::BLOCK_SIZE;
 use super::metadata::IsoMetadata;
-use super::metadata::METADATA_NAME;
+
 use super::volume::DESCRIPTOR_SECTOR;
 use super::volume::SYSTEM_AREA_SIZE;
+use super::{Iso9660CodecArgs, rebuild, volume};
 use crate::codecs::Codec;
 use crate::codecs::CodecHandlingConfidence;
 use crate::codecs::DecodedArtifact;
-use crate::codecs::cdrom::filesystem::iso9660::Iso9660;
+use crate::codecs::LudaredCodecArgs;
+use crate::codecs::cdrom::filesystem::iso9660::Iso9660 as PublicIso9660;
+use crate::codecs::errors::CodecError;
 
 /// The first byte of the image's descriptor set.
 const DESCRIPTOR_START: usize = DESCRIPTOR_SECTOR as usize * BLOCK_SIZE;
 
-fn metadata(artifacts: &[DecodedArtifact]) -> IsoMetadata {
-  IsoMetadata::from_json(&artifacts[0].data).unwrap()
+/// Keeps the existing planner tests on its metadata model while the public
+/// codec exposes only files and obtains that model from the pristine image.
+struct Plan {
+  metadata: IsoMetadata,
+  files: Vec<DecodedArtifact>,
+}
+
+struct PlannerHarness;
+
+#[expect(
+  clippy::unused_self,
+  reason = "Test harness mirrors Codec method calls"
+)]
+impl PlannerHarness {
+  fn can_handle(self, data: &[u8]) -> Result<CodecHandlingConfidence, CodecError> {
+    PublicIso9660.can_handle(data)
+  }
+
+  fn decode(self, data: &[u8], args: Option<&str>) -> Result<Plan, CodecError> {
+    let options = Iso9660CodecArgs::from_args(args)?;
+    let files = PublicIso9660.decode(data, args)?;
+    let reading = volume::read_layout(data, options.out_of_bounds_entries)?;
+    let metadata = IsoMetadata {
+      volume_identifier: reading.volume_identifier,
+      file_order: reading.files.into_iter().map(|file| file.name).collect(),
+      layout: reading.layout,
+    };
+    Ok(Plan { metadata, files })
+  }
+
+  fn encode(self, artifacts: &Plan, args: Option<&str>) -> Result<Vec<u8>, CodecError> {
+    let options = Iso9660CodecArgs::from_args(args)?;
+    let Plan { metadata, files } = artifacts;
+    let ordered = PublicIso9660::order(metadata, files.iter().map(super::IsoFile::from).collect())?;
+    rebuild::build(metadata, &ordered, options.placement)
+  }
+}
+
+#[test]
+fn public_codec_rebuilds_from_pristine_without_metadata_artifacts() {
+  let source = build("DISC", vec![file("A.TXT", b"a")]);
+  let mut artifacts = PublicIso9660.decode(&source, None).unwrap();
+  assert_eq!(artifacts.len(), 1);
+  assert_eq!(artifacts[0].name, "A.TXT");
+  assert_eq!(
+    PublicIso9660
+      .encode(source.clone(), &artifacts, None)
+      .unwrap(),
+    source
+  );
+  artifacts[0].data = vec![b'x'; BLOCK_SIZE * 3];
+  let rebuilt = PublicIso9660.encode(source, &artifacts, None).unwrap();
+  assert_eq!(
+    PublicIso9660.decode(&rebuilt, None).unwrap()[0].data,
+    artifacts[0].data
+  );
+}
+
+fn metadata(artifacts: &Plan) -> IsoMetadata {
+  artifacts.metadata.clone()
 }
 
 /// A copy of the artifacts, which `DecodedArtifact` cannot make of itself.
-fn copy(artifacts: &[DecodedArtifact]) -> Vec<DecodedArtifact> {
-  artifacts
-    .iter()
-    .map(|artifact| DecodedArtifact {
-      name: artifact.name.clone(),
-      data: artifact.data.clone(),
-    })
-    .collect()
+fn copy(artifacts: &Plan) -> Plan {
+  Plan {
+    metadata: metadata(artifacts),
+    files: artifacts
+      .files
+      .iter()
+      .map(|file| DecodedArtifact {
+        name: file.name.clone(),
+        data: file.data.clone(),
+      })
+      .collect(),
+  }
 }
 
 /// Replaces the contents of one file, leaving every other artifact alone.
-fn replacing(artifacts: &[DecodedArtifact], name: &str, data: Vec<u8>) -> Vec<DecodedArtifact> {
+fn replacing(artifacts: &Plan, name: &str, data: Vec<u8>) -> Plan {
   let mut artifacts = copy(artifacts);
 
   let file = artifacts
+    .files
     .iter_mut()
     .find(|artifact| artifact.name == name)
     .unwrap_or_else(|| panic!("the decode should hold a file named '{name}'"));
@@ -60,9 +126,9 @@ fn replacing(artifacts: &[DecodedArtifact], name: &str, data: Vec<u8>) -> Vec<De
 }
 
 /// Replaces the metadata of a decode, leaving every file artifact alone.
-fn with_metadata(artifacts: &[DecodedArtifact], metadata: &IsoMetadata) -> Vec<DecodedArtifact> {
+fn with_metadata(artifacts: &Plan, metadata: &IsoMetadata) -> Plan {
   let mut artifacts = copy(artifacts);
-  artifacts[0].data = metadata.to_json().unwrap();
+  artifacts.metadata = metadata.clone();
 
   artifacts
 }
@@ -70,8 +136,8 @@ fn with_metadata(artifacts: &[DecodedArtifact], metadata: &IsoMetadata) -> Vec<D
 /// Decodes an image and rebuilds it, which for an unchanged decode has to give
 /// the image back byte for byte.
 fn rebuild(image: &[u8]) -> Vec<u8> {
-  let artifacts = Iso9660.decode(image, None).unwrap();
-  let rebuilt = Iso9660.encode(Vec::new(), &artifacts, None).unwrap();
+  let artifacts = PlannerHarness.decode(image, None).unwrap();
+  let rebuilt = PlannerHarness.encode(&artifacts, None).unwrap();
 
   assert_eq!(
     rebuilt.len(),
@@ -114,8 +180,8 @@ fn assert_same(rebuilt: &[u8], original: &[u8], what: &str) {
 }
 
 /// Rebuilds the artifacts as they stand, without requiring the image's bytes.
-fn encode(artifacts: &[DecodedArtifact]) -> Vec<u8> {
-  Iso9660.encode(Vec::new(), artifacts, None).unwrap()
+fn encode(artifacts: &Plan) -> Vec<u8> {
+  PlannerHarness.encode(artifacts, None).unwrap()
 }
 
 fn build(volume_identifier: &str, files: Vec<IsoFile>) -> Vec<u8> {
@@ -185,9 +251,10 @@ fn artifact(name: &str, data: &[u8]) -> DecodedArtifact {
   }
 }
 
-/// The names a decode produced, metadata first.
-fn names(artifacts: &[DecodedArtifact]) -> Vec<&str> {
+/// The files in physical order.
+fn names(artifacts: &Plan) -> Vec<&str> {
   artifacts
+    .files
     .iter()
     .map(|artifact| artifact.name.as_str())
     .collect()
@@ -482,10 +549,10 @@ fn stamp_system_area(image: &mut [u8]) {
 /// `DecodedArtifact` carries no `Debug`, so a test cannot simply unwrap the
 /// error side of a decode.
 fn decode_error(image: &[u8], args: Option<&str>) -> String {
-  match Iso9660.decode(image, args) {
+  match PlannerHarness.decode(image, args) {
     Ok(artifacts) => panic!(
       "the image should have been refused, and {} artifacts came back",
-      artifacts.len()
+      artifacts.files.len()
     ),
     Err(err) => err.to_string(),
   }
@@ -546,7 +613,7 @@ fn flag_record(image: &mut [u8], identifier: &str, flags: u8) {
 #[test]
 fn recognizes_an_iso_9660_image() {
   assert_eq!(
-    Iso9660.can_handle(&sample()).unwrap(),
+    PlannerHarness.can_handle(&sample()).unwrap(),
     CodecHandlingConfidence::Certain
   );
 }
@@ -568,7 +635,7 @@ fn refuses_input_that_is_not_an_iso_9660_image() {
     },
   ] {
     assert_eq!(
-      Iso9660.can_handle(&data).unwrap(),
+      PlannerHarness.can_handle(&data).unwrap(),
       CodecHandlingConfidence::No,
       "should not have been recognized"
     );
@@ -577,13 +644,13 @@ fn refuses_input_that_is_not_an_iso_9660_image() {
 
 #[test]
 fn extracts_every_file_with_its_directory_structure() {
-  let artifacts = Iso9660.decode(&sample(), None).unwrap();
+  let artifacts = PlannerHarness.decode(&sample(), None).unwrap();
 
   // In the order the files sit on the disc. Hadris lays a directory's own
   // files down before those of the directories it holds, so the two at the
   // root precede the two below.
   assert_eq!(
-    names(&artifacts)[1..],
+    names(&artifacts),
     [
       "Z.BIN",
       "M.BIN",
@@ -612,7 +679,7 @@ fn keeps_the_volume_identifier_it_was_given() {
     &"X".repeat(32),
   ] {
     let source = build(volume, vec![file("F.BIN", b"x")]);
-    let artifacts = Iso9660.decode(&source, None).unwrap();
+    let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
     assert_eq!(
       metadata(&artifacts).volume_identifier,
@@ -621,7 +688,7 @@ fn keeps_the_volume_identifier_it_was_given() {
     );
 
     assert_eq!(
-      metadata(&Iso9660.decode(&rebuild(&source), None).unwrap()).volume_identifier,
+      metadata(&PlannerHarness.decode(&rebuild(&source), None).unwrap()).volume_identifier,
       volume,
       "and the rebuild"
     );
@@ -634,12 +701,12 @@ fn keeps_a_volume_identifier_the_charset_would_rather_not_write() {
   // the exact value is what the round trip has to keep.
   let source = build("My Saturn Disc", vec![file("F.BIN", b"x")]);
 
-  let rebuilt = Iso9660
-    .encode(Vec::new(), &Iso9660.decode(&source, None).unwrap(), None)
+  let rebuilt = PlannerHarness
+    .encode(&PlannerHarness.decode(&source, None).unwrap(), None)
     .unwrap();
 
   assert_eq!(
-    metadata(&Iso9660.decode(&rebuilt, None).unwrap()).volume_identifier,
+    metadata(&PlannerHarness.decode(&rebuilt, None).unwrap()).volume_identifier,
     "My Saturn Disc",
     "the identifier should survive decode, encode and decode as it stands"
   );
@@ -648,7 +715,7 @@ fn keeps_a_volume_identifier_the_charset_would_rather_not_write() {
 #[test]
 fn orders_the_metadata_by_where_the_files_sit() {
   let source = sample();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   // Directory listings are alphabetical, so A/FIRST.BIN would come before
   // Z.BIN were the metadata recording that instead of the layout.
@@ -656,67 +723,20 @@ fn orders_the_metadata_by_where_the_files_sit() {
 }
 
 #[test]
-fn writes_the_metadata_as_readable_json() {
-  let artifacts = Iso9660.decode(&sample(), None).unwrap();
-  let json = String::from_utf8(artifacts[0].data.clone()).unwrap();
-  let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
-
-  assert_eq!(parsed["volume_identifier"], "LUDARED");
-  assert_eq!(
-    parsed["file_order"],
-    serde_json::json!([
-      "Z.BIN",
-      "M.BIN",
-      "A/FIRST.BIN",
-      "DIR/INNER.BIN"
-    ])
-  );
-
-  let layout = &parsed["layout"];
-
-  assert_eq!(layout["image_sectors"], 27);
-  assert_eq!(layout["volume_space_size"], 27);
-  // A field holding the value ISO 9660 mandates is left out, so that the
-  // metadata says what is unusual about the image and nothing more.
-  assert!(
-    layout["primary"].get("logical_block_size").is_none(),
-    "the block size the codec works in needs no recording"
-  );
-  assert_eq!(
-    metadata(&artifacts).layout.primary.logical_block_size,
-    2048,
-    "and reading it back fills the mandated value in"
-  );
-  assert_eq!(layout["path_table"]["entries"][0]["name"], "\u{0}");
-  assert!(layout["system_area"].is_null(), "an empty area is left out");
-
-  // The terminator that closes the descriptor set is not a structure the codec
-  // models, so it is preserved as the bytes it is.
-  let opaque = layout["opaque"]
-    .as_array()
-    .expect("the terminator should be preserved");
-
-  assert_eq!(opaque.len(), 1);
-  assert_eq!(opaque[0]["offset"], 34816, "the block it sits in");
-  assert!(
-    opaque[0]["data"]
-      .as_str()
-      .unwrap()
-      .starts_with("ff4344303031"),
-    "the descriptor set terminator"
-  );
-
-  // A directory is its records, the entries for itself and its parent first.
-  let root = &layout["directories"][0];
-  assert_eq!(root["path"], "");
-  assert_eq!(root["records"][0]["name"], "\u{0}");
-  assert_eq!(root["records"][1]["name"], "\u{1}");
-  assert_eq!(root["records"].as_array().unwrap().len(), 6);
-
-  assert!(
-    json.contains('\n'),
-    "the metadata should be readable as it stands"
-  );
+fn reads_the_layout_from_the_pristine() {
+  let plan = PlannerHarness.decode(&sample(), None).unwrap();
+  let layout = plan.metadata.layout;
+  assert_eq!(layout.image_sectors, 27);
+  assert_eq!(layout.volume_space_size, 27);
+  assert_eq!(layout.primary.logical_block_size, 2048);
+  assert_eq!(layout.opaque.len(), 1);
+  assert_eq!(layout.opaque[0].offset, 34816);
+  assert!(layout.opaque[0].data.as_bytes().starts_with(b"\xffCD001"));
+  let root = &layout.directories[0];
+  assert_eq!(root.path, "");
+  assert_eq!(root.records[0].name, "\u{0}");
+  assert_eq!(root.records[1].name, "\u{1}");
+  assert_eq!(root.records.len(), 6);
 }
 
 #[test]
@@ -740,13 +760,13 @@ fn rebuilds_naming_the_volume_the_metadata_records() {
   // into the descriptor and the root's record, so two builds of the same fixture
   // are not necessarily the same image.
   let mut expected = sample();
-  let artifacts = Iso9660.decode(&expected, None).unwrap();
+  let artifacts = PlannerHarness.decode(&expected, None).unwrap();
 
   let mut renamed = metadata(&artifacts);
   renamed.volume_identifier = "RENAMED_VOLUME".to_owned();
 
   let rebuilt = encode(&with_metadata(&artifacts, &renamed));
-  let again = Iso9660.decode(&rebuilt, None).unwrap();
+  let again = PlannerHarness.decode(&rebuilt, None).unwrap();
 
   assert_eq!(metadata(&again).volume_identifier, "RENAMED_VOLUME");
 
@@ -769,7 +789,7 @@ fn rebuilds_naming_the_volume_the_metadata_records() {
 #[test]
 fn rebuilds_after_a_file_changes_size() {
   let source = sample();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   for (name, data) in [
     ("Z.BIN", vec![b'z'; 9000]),
@@ -794,7 +814,7 @@ fn rebuilds_after_a_file_changes_size() {
 #[test]
 fn keeps_a_file_of_the_same_size_where_it_was() {
   let source = sample();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let rebuilt = encode(&replacing(&artifacts, "M.BIN", b"M".to_vec()));
 
@@ -811,7 +831,7 @@ fn keeps_a_file_of_the_same_size_where_it_was() {
 #[test]
 fn keeps_a_smaller_file_where_it_was() {
   let source = sample();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let rebuilt = encode(&replacing(&artifacts, "Z.BIN", b"zz".to_vec()));
 
@@ -827,7 +847,7 @@ fn grows_a_file_within_its_own_blocks() {
     "BIG.BIN",
     &[b'z'; 3000],
   )]);
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let rebuilt = encode(&replacing(&artifacts, "BIG.BIN", vec![b'z'; 4096]));
 
@@ -846,7 +866,7 @@ fn moves_a_file_whose_own_blocks_cannot_hold_it() {
     file("FIRST.BIN", &[b'a'; 4096]),
     file("SECOND.BIN", b"second"),
   ]);
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
   let before = blocks(&source)
     .into_iter()
     .find(|(path, _)| path == "FIRST.BIN")
@@ -878,7 +898,7 @@ fn grows_a_standalone_image_past_the_blocks_it_held() {
     file("FIRST.BIN", &[b'a'; 4096]),
     file("SECOND.BIN", &[b'b'; 4096]),
   ]);
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   assert_eq!(
     both_ended(&source, DESCRIPTOR_START + 80) as usize * BLOCK_SIZE,
@@ -943,7 +963,7 @@ fn rebuilds_after_a_file_shrinks_to_nothing() {
     file("KEEP.BIN", b"keep"),
     file("DROP.BIN", b"drop"),
   ]);
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let rebuilt = encode(&replacing(&artifacts, "DROP.BIN", Vec::new()));
 
@@ -962,7 +982,7 @@ fn rebuilds_after_a_file_grows_from_nothing() {
     file("EMPTY.BIN", b""),
     file("FULL.BIN", b"full"),
   ]);
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let rebuilt = encode(&replacing(
     &artifacts,
@@ -985,7 +1005,7 @@ fn rebuilds_after_a_file_grows_from_nothing() {
 #[test]
 fn rebuilds_a_file_added_to_the_metadata_and_the_artifacts() {
   let source = sample();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   // The file has to be named in the metadata as well as handed over: the
   // metadata is what says where it goes.
@@ -993,7 +1013,7 @@ fn rebuilds_a_file_added_to_the_metadata_and_the_artifacts() {
   meta.file_order.push("EXTRA.BIN".to_owned());
 
   let mut extended = with_metadata(&artifacts, &meta);
-  extended.push(artifact("EXTRA.BIN", b"extra"));
+  extended.files.push(artifact("EXTRA.BIN", b"extra"));
 
   let rebuilt = encode(&extended);
   let contents = read_back(&rebuilt);
@@ -1016,13 +1036,13 @@ fn rebuilds_a_file_added_to_the_metadata_and_the_artifacts() {
 #[test]
 fn adds_a_file_below_a_directory() {
   let source = sample();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let mut meta = metadata(&artifacts);
   meta.file_order.push("A/ADDED.BIN".to_owned());
 
   let mut extended = with_metadata(&artifacts, &meta);
-  extended.push(artifact("A/ADDED.BIN", b"added"));
+  extended.files.push(artifact("A/ADDED.BIN", b"added"));
 
   let rebuilt = encode(&extended);
 
@@ -1043,10 +1063,10 @@ fn adds_a_file_below_a_directory() {
 /// twice, and one the layout holds that no artifact carries.
 #[test]
 fn refuses_an_artifact_set_the_layout_disagrees_about() {
-  let artifacts = Iso9660.decode(&sample(), None).unwrap();
+  let artifacts = PlannerHarness.decode(&sample(), None).unwrap();
 
   let mut unplaced = copy(&artifacts);
-  unplaced.push(artifact("EXTRA.BIN", b"extra"));
+  unplaced.files.push(artifact("EXTRA.BIN", b"extra"));
 
   let mut missing = metadata(&artifacts);
   missing.file_order.push("MISSING.BIN".to_owned());
@@ -1058,7 +1078,7 @@ fn refuses_an_artifact_set_the_layout_disagrees_about() {
   uncarried.file_order.retain(|path| path != "M.BIN");
 
   let mut dropped = with_metadata(&artifacts, &uncarried);
-  dropped.retain(|held| held.name != "M.BIN");
+  dropped.files.retain(|held| held.name != "M.BIN");
 
   for (what, refused, named) in [
     (
@@ -1080,8 +1100,8 @@ fn refuses_an_artifact_set_the_layout_disagrees_about() {
     // only an edit to the layout says that, and a rebuild will not guess at it.
     ("a file no artifact carries", dropped, "M.BIN"),
   ] {
-    let err = Iso9660
-      .encode(Vec::new(), &refused, None)
+    let err = PlannerHarness
+      .encode(&refused, None)
       .unwrap_err()
       .to_string();
 
@@ -1094,15 +1114,15 @@ fn refuses_an_artifact_set_the_layout_disagrees_about() {
 
 #[test]
 fn refuses_a_file_added_below_a_directory_the_image_does_not_hold() {
-  let artifacts = Iso9660.decode(&sample(), None).unwrap();
+  let artifacts = PlannerHarness.decode(&sample(), None).unwrap();
 
   let mut meta = metadata(&artifacts);
   meta.file_order.push("NOWHERE/ADDED.BIN".to_owned());
 
   let mut extended = with_metadata(&artifacts, &meta);
-  extended.push(artifact("NOWHERE/ADDED.BIN", b"added"));
+  extended.files.push(artifact("NOWHERE/ADDED.BIN", b"added"));
 
-  let err = Iso9660.encode(Vec::new(), &extended, None).unwrap_err();
+  let err = PlannerHarness.encode(&extended, None).unwrap_err();
 
   assert!(
     err.to_string().contains("NOWHERE"),
@@ -1112,7 +1132,7 @@ fn refuses_a_file_added_below_a_directory_the_image_does_not_hold() {
 
 #[test]
 fn refuses_a_name_level_1_cannot_hold() {
-  let artifacts = Iso9660.decode(&sample(), None).unwrap();
+  let artifacts = PlannerHarness.decode(&sample(), None).unwrap();
   let mut accepted = Vec::new();
 
   for name in [
@@ -1131,9 +1151,9 @@ fn refuses_a_name_level_1_cannot_hold() {
     meta.file_order.push(name.to_owned());
 
     let mut extended = with_metadata(&artifacts, &meta);
-    extended.push(artifact(name, b"x"));
+    extended.files.push(artifact(name, b"x"));
 
-    if let Err(err) = Iso9660.encode(Vec::new(), &extended, None) {
+    if let Err(err) = PlannerHarness.encode(&extended, None) {
       let err = err.to_string();
 
       assert!(err.contains("Level 1"), "{err}");
@@ -1151,7 +1171,7 @@ fn refuses_a_name_level_1_cannot_hold() {
 
 #[test]
 fn accepts_every_name_level_1_does_hold() {
-  let artifacts = Iso9660.decode(&sample(), None).unwrap();
+  let artifacts = PlannerHarness.decode(&sample(), None).unwrap();
 
   for name in [
     "AB",
@@ -1167,9 +1187,9 @@ fn accepts_every_name_level_1_does_hold() {
     meta.file_order.push(name.to_owned());
 
     let mut extended = with_metadata(&artifacts, &meta);
-    extended.push(artifact(name, b"x"));
+    extended.files.push(artifact(name, b"x"));
 
-    let rebuilt = Iso9660.encode(Vec::new(), &extended, None).unwrap();
+    let rebuilt = PlannerHarness.encode(&extended, None).unwrap();
 
     assert!(
       read_back(&rebuilt).iter().any(|(path, _)| path == name),
@@ -1200,70 +1220,19 @@ fn never_puts_the_metadata_inside_the_image() {
 }
 
 #[test]
-fn takes_the_metadata_off_the_front_whatever_it_is_named() {
-  let mut renamed = copy(&Iso9660.decode(&sample(), None).unwrap());
-  renamed[0].name = "ANYTHING_AT_ALL".to_owned();
-
-  let rebuilt = encode(&renamed);
-
-  // Position is what identifies the metadata, so the name it happens to carry
-  // says nothing about where it goes or what the volume ends up called.
-  assert_eq!(read_back(&rebuilt), read_back(&sample()));
-
-  assert_eq!(
-    metadata(&Iso9660.decode(&rebuilt, None).unwrap()).volume_identifier,
-    "LUDARED",
-    "the filename should have had no say in the volume identifier"
-  );
-}
-
-#[test]
-fn refuses_artifacts_with_no_metadata() {
-  let artifacts = Iso9660.decode(&sample(), None).unwrap();
-
-  assert!(Iso9660.encode(Vec::new(), &artifacts[1..], None).is_err());
-  assert!(Iso9660.encode(Vec::new(), &[], None).is_err());
+fn rejects_an_empty_pristine() {
+  let files = PublicIso9660.decode(&sample(), None).unwrap();
+  assert!(PublicIso9660.encode(Vec::new(), &files, None).is_err());
 }
 
 #[test]
 fn refuses_artifacts_of_the_same_name() {
-  let artifacts = [
-    artifact(
-      METADATA_NAME,
-      &Iso9660.decode(&sample(), None).unwrap()[0].data,
-    ),
-    artifact("A.BIN", b"one"),
-    artifact("A.BIN", b"two"),
-  ];
-
-  assert!(Iso9660.encode(Vec::new(), &artifacts, None).is_err());
-}
-
-#[test]
-fn refuses_metadata_that_is_not_the_shape_it_expects() {
-  let artifacts = Iso9660.decode(&sample(), None).unwrap();
-
-  for json in [
-    &b"not json at all"[..],
-    b"[]",
-    b"{}",
-    br#"{"volume_identifier":"X"}"#,
-    br#"{"volume_identifier":"X","file_order":[["A.BIN"]]}"#,
-    br#"{"volume_identifier":"X","file_order":[],"layout":{}}"#,
-    br#"{"volume_identifier":42,"file_order":[],"layout":null}"#,
-    br#"{"volume_identifier":"X","file_order":[],"layout":{"image_sectors":1,"volume_space_size":1,"primary":{},"path_table":{},"directories":[],"system_area":"zz"}}"#,
-  ] {
-    let mut broken = copy(&artifacts);
-    broken[0].data = json.to_vec();
-
-    let err = Iso9660.encode(Vec::new(), &broken, None).unwrap_err();
-
-    assert!(
-      err.to_string().contains("ISO metadata"),
-      "'{}' should be refused: {err}",
-      String::from_utf8_lossy(json)
-    );
-  }
+  let mut files = PublicIso9660.decode(&sample(), None).unwrap();
+  files[1].name = files[0].name.clone();
+  assert!(matches!(
+    PublicIso9660.encode(sample(), &files, None),
+    Err(CodecError::DuplicateArtifact(_))
+  ));
 }
 
 #[test]
@@ -1295,9 +1264,9 @@ fn keeps_nested_directories_and_duplicate_basenames_apart() {
     ),
   ]);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
   assert_eq!(
-    names(&artifacts)[1..],
+    names(&artifacts),
     [
       "Z/DATA.BIN",
       "A/DATA.BIN",
@@ -1350,9 +1319,9 @@ fn decodes_an_image_holding_no_files_at_all() {
     "EMPTY",
     vec![],
   )]);
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
-  assert_eq!(names(&artifacts), [METADATA_NAME]);
+  assert_eq!(names(&artifacts), Vec::<&str>::new());
   assert_eq!(
     metadata(&artifacts).file_order,
     [] as [std::string::String; 0]
@@ -1363,8 +1332,12 @@ fn decodes_an_image_holding_no_files_at_all() {
 
 #[test]
 fn refuses_input_holding_no_volume_descriptor() {
-  assert!(Iso9660.decode(&vec![0u8; 16 * BLOCK_SIZE], None).is_err());
-  assert!(Iso9660.decode(&[], None).is_err());
+  assert!(
+    PlannerHarness
+      .decode(&vec![0u8; 16 * BLOCK_SIZE], None)
+      .is_err()
+  );
+  assert!(PlannerHarness.decode(&[], None).is_err());
 }
 
 /// An image that does not hold whole blocks, or ends before the structures it
@@ -1377,7 +1350,11 @@ fn refuses_a_truncated_image() {
   assert!(err.contains("whole number of"), "{err}");
 
   // Nothing but the System Area, so no descriptor set at all.
-  assert!(Iso9660.decode(&source[..DESCRIPTOR_START], None).is_err());
+  assert!(
+    PlannerHarness
+      .decode(&source[..DESCRIPTOR_START], None)
+      .is_err()
+  );
 
   // Cut before the path tables the descriptor names.
   let err = decode_error(&source[..18 * BLOCK_SIZE], None);
@@ -1519,9 +1496,9 @@ fn supplies_the_version_suffix_the_decoder_strips() {
     "a Level 1 file identifier carries a version"
   );
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
   assert_eq!(
-    names(&artifacts)[1..],
+    names(&artifacts),
     ["GAME.BIN"],
     "the artifact should be named without the version"
   );
@@ -1544,7 +1521,7 @@ fn keeps_the_bytes_that_follow_the_filesystem() {
 
   source.extend_from_slice(&trailing);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
   let layout = metadata(&artifacts).layout;
 
   assert_eq!(
@@ -1572,7 +1549,7 @@ fn records_the_bytes_a_writer_left_in_the_descriptor() {
 
   source[DESCRIPTOR_START + 883..DESCRIPTOR_START + 883 + stamp.len()].copy_from_slice(stamp);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   assert_eq!(
     metadata(&artifacts)
@@ -1700,7 +1677,7 @@ fn keeps_the_record_of_a_file_that_lies_beyond_the_image() {
   let mut source = sample();
   move_beyond_the_image(&mut source, "M.BIN;1", 900, 4096);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   assert!(
     !names(&artifacts).contains(&"M.BIN"),
@@ -1727,15 +1704,15 @@ fn refuses_to_change_a_file_that_lies_beyond_the_image() {
   let mut source = sample();
   move_beyond_the_image(&mut source, "M.BIN;1", 900, 4096);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let mut meta = metadata(&artifacts);
   meta.file_order.push("M.BIN".to_owned());
 
   let mut extended = with_metadata(&artifacts, &meta);
-  extended.push(artifact("M.BIN", b"elsewhere"));
+  extended.files.push(artifact("M.BIN", b"elsewhere"));
 
-  let err = Iso9660.encode(Vec::new(), &extended, None).unwrap_err();
+  let err = PlannerHarness.encode(&extended, None).unwrap_err();
 
   assert!(
     err.to_string().contains("lie outside the image"),
@@ -1752,7 +1729,7 @@ fn grows_an_image_that_declares_data_it_does_not_hold() {
   let mut source = sample();
   move_beyond_the_image(&mut source, "M.BIN;1", 900, 4096);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   // The image is packed, so a file that outgrows its own blocks takes room past
   // the image's end, and the image grows to hold it.
@@ -1815,13 +1792,9 @@ fn refuses_to_grow_an_image_whose_record_straddles_its_end() {
   source.extend(std::iter::repeat_n(0u8, BLOCK_SIZE));
   move_beyond_the_image(&mut source, "M.BIN;1", 27, 4096);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
-  let err = Iso9660
-    .encode(
-      Vec::new(),
-      &replacing(&artifacts, "Z.BIN", vec![b'z'; 4096]),
-      None,
-    )
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
+  let err = PlannerHarness
+    .encode(&replacing(&artifacts, "Z.BIN", vec![b'z'; 4096]), None)
     .unwrap_err()
     .to_string();
 
@@ -1850,7 +1823,7 @@ fn grows_an_image_whose_volume_declares_blocks_past_a_compact_disc() {
   declare_volume_space_size(&mut source, 2_400_000);
   move_beyond_the_image(&mut source, "M.BIN;1", 2_399_000, 4096);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
   let rebuilt = encode(&replacing(&artifacts, "Z.BIN", vec![b'z'; 4096]));
 
   assert!(rebuilt.len() > source.len(), "the image should have grown");
@@ -1878,7 +1851,7 @@ fn refuses_a_layout_that_would_write_over_the_bytes_it_preserves() {
   let mut source = sample();
   source.extend(std::iter::repeat_n(0x5Au8, BLOCK_SIZE));
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   // A hand edit that points opaque bytes at a file's own extent: a rebuild
   // cannot write both, and says so rather than choosing.
@@ -1888,8 +1861,8 @@ fn refuses_a_layout_that_would_write_over_the_bytes_it_preserves() {
     data: super::metadata::Hex::from(&b"over the tree"[..]),
   });
 
-  let err = Iso9660
-    .encode(Vec::new(), &with_metadata(&artifacts, &meta), None)
+  let err = PlannerHarness
+    .encode(&with_metadata(&artifacts, &meta), None)
     .unwrap_err();
 
   assert!(
@@ -1908,7 +1881,7 @@ fn refuses_a_layout_that_would_write_over_the_bytes_it_preserves() {
 /// collision.
 #[test]
 fn refuses_a_layout_that_writes_one_file_over_another() {
-  let artifacts = Iso9660.decode(&ordered(), None).unwrap();
+  let artifacts = PlannerHarness.decode(&ordered(), None).unwrap();
 
   let (first, _) = extent_of(&ordered(), "FIRST.BIN");
 
@@ -1926,8 +1899,8 @@ fn refuses_a_layout_that_writes_one_file_over_another() {
 
   second.extent = first;
 
-  let err = Iso9660
-    .encode(Vec::new(), &with_metadata(&artifacts, &meta), None)
+  let err = PlannerHarness
+    .encode(&with_metadata(&artifacts, &meta), None)
     .unwrap_err()
     .to_string();
 
@@ -1951,8 +1924,8 @@ fn refuses_a_layout_that_writes_one_file_over_another() {
 
   second.extent = first;
 
-  let rebuilt = Iso9660
-    .encode(Vec::new(), &with_metadata(&shrunk, &meta), None)
+  let rebuilt = PlannerHarness
+    .encode(&with_metadata(&shrunk, &meta), None)
     .expect("an empty file at a taken extent writes nothing there and should rebuild");
 
   assert_eq!(
@@ -1967,7 +1940,7 @@ fn drops_the_files_that_lie_beyond_the_image_when_asked() {
   let mut source = sample();
   move_beyond_the_image(&mut source, "M.BIN;1", 900, 4096);
 
-  let artifacts = Iso9660
+  let artifacts = PlannerHarness
     .decode(&source, Some(r#"{"out_of_bounds_entries":"ignore"}"#))
     .unwrap();
 
@@ -1981,7 +1954,7 @@ fn drops_the_files_that_lie_beyond_the_image_when_asked() {
     "the record should have been dropped"
   );
 
-  let rebuilt = Iso9660.encode(Vec::new(), &artifacts, None).unwrap();
+  let rebuilt = PlannerHarness.encode(&artifacts, None).unwrap();
 
   assert!(
     !read_back(&rebuilt).iter().any(|(path, _)| path == "M.BIN"),
@@ -2018,16 +1991,15 @@ fn reads_the_iso_9660_names_of_an_image_carrying_both_extensions() {
     return;
   };
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
-  assert_eq!(artifacts[0].name, METADATA_NAME);
   assert_eq!(
     metadata(&artifacts).volume_identifier,
     "BOTH",
     "the identifier comes from the primary descriptor, not the Joliet one"
   );
   assert_eq!(
-    names(&artifacts)[1..],
+    names(&artifacts),
     [
       "LOWER.BIN",
       "NOEXTENS."
@@ -2055,7 +2027,7 @@ fn refuses_to_move_a_file_whose_record_carries_a_system_use_area() {
     return;
   };
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
   let layout = &metadata(&artifacts).layout;
   let extent_of = |identifier: &str| {
     layout
@@ -2075,9 +2047,8 @@ fn refuses_to_move_a_file_whose_record_carries_a_system_use_area() {
   // codec preserves without interpreting. It will not assume that an area which
   // said where a file sat still says it after the file moves, so a file that
   // outgrows the room that follows it is refused rather than moved.
-  let err = Iso9660
+  let err = PlannerHarness
     .encode(
-      Vec::new(),
       &replacing(&artifacts, "LOWER.BIN", vec![b'a'; 4_000_000]),
       None,
     )
@@ -2098,8 +2069,8 @@ fn refuses_to_move_a_file_whose_record_carries_a_system_use_area() {
 
   assert_eq!(held.len(), 4096);
   assert_eq!(
-    Iso9660
-      .encode(Vec::new(), &replacing(&artifacts, "LOWER.BIN", held), None)
+    PlannerHarness
+      .encode(&replacing(&artifacts, "LOWER.BIN", held), None)
       .unwrap(),
     source
   );
@@ -2116,11 +2087,10 @@ fn refuses_to_grow_a_file_whose_image_carries_a_supplementary_descriptor() {
     return;
   };
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
-  let err = Iso9660
+  let err = PlannerHarness
     .encode(
-      Vec::new(),
       &replacing(&artifacts, "LOWER.BIN", vec![b'a'; 4_000_000]),
       None,
     )
@@ -2152,12 +2122,11 @@ fn decodes_an_image_no_reader_was_involved_in_writing() {
     return;
   };
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
-  assert_eq!(artifacts[0].name, METADATA_NAME);
   assert_eq!(metadata(&artifacts).volume_identifier, "PROBE");
   assert_eq!(
-    names(&artifacts)[1..],
+    names(&artifacts),
     [
       "ALPHA.BIN",
       "NOEXTENS.",
@@ -2212,10 +2181,9 @@ fn reads_back_what_it_writes_through_a_reader_that_is_not_hadris() {
 // -------------------------------------------------------- placement policies
 
 /// Rebuilds a decode under one placement policy.
-fn encode_under(artifacts: &[DecodedArtifact], placement: &str) -> Vec<u8> {
-  Iso9660
+fn encode_under(artifacts: &Plan, placement: &str) -> Vec<u8> {
+  PlannerHarness
     .encode(
-      Vec::new(),
       artifacts,
       Some(&format!(r#"{{"placement":"{placement}"}}"#)),
     )
@@ -2223,9 +2191,8 @@ fn encode_under(artifacts: &[DecodedArtifact], placement: &str) -> Vec<u8> {
 }
 
 /// The message a rebuild under one placement policy was refused with.
-fn encode_error(artifacts: &[DecodedArtifact], placement: &str) -> String {
-  match Iso9660.encode(
-    Vec::new(),
+fn encode_error(artifacts: &Plan, placement: &str) -> String {
+  match PlannerHarness.encode(
     artifacts,
     Some(&format!(r#"{{"placement":"{placement}"}}"#)),
   ) {
@@ -2407,7 +2374,7 @@ fn ordered() -> Vec<u8> {
 #[test]
 fn every_placement_policy_rebuilds_an_unchanged_image_byte_for_byte() {
   for source in [ordered(), sample()] {
-    let artifacts = Iso9660.decode(&source, None).unwrap();
+    let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
     for placement in [
       "shift",
@@ -2431,7 +2398,7 @@ fn every_placement_policy_rebuilds_an_unchanged_image_byte_for_byte() {
 #[test]
 fn args_that_name_no_placement_keep_the_planner_the_codec_had() {
   let source = ordered();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let (first, _) = extent_of(&source, "FIRST.BIN");
   let (second, _) = extent_of(&source, "SECOND.BIN");
@@ -2443,7 +2410,7 @@ fn args_that_name_no_placement_keep_the_planner_the_codec_had() {
   );
 
   assert_eq!(
-    Iso9660.encode(Vec::new(), &grown, Some("{}")).unwrap(),
+    PlannerHarness.encode(&grown, Some("{}")).unwrap(),
     encode_under(&grown, "relocate"),
     "args that name no placement should plan the way the codec did before there were policies"
   );
@@ -2451,7 +2418,7 @@ fn args_that_name_no_placement_keep_the_planner_the_codec_had() {
   // The args a decode added now is recorded with, which is what a manifest
   // written from here on carries.
   let recorded = r#"{"placement":"shift"}"#;
-  let rebuilt = Iso9660.encode(Vec::new(), &grown, Some(recorded)).unwrap();
+  let rebuilt = PlannerHarness.encode(&grown, Some(recorded)).unwrap();
 
   assert_eq!(
     extent_of(&rebuilt, "FIRST.BIN").0,
@@ -2467,7 +2434,7 @@ fn args_that_name_no_placement_keep_the_planner_the_codec_had() {
 #[test]
 fn shift_pushes_what_follows_a_file_that_grew() {
   let source = ordered();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let (first, _) = extent_of(&source, "FIRST.BIN");
   let (second, _) = extent_of(&source, "SECOND.BIN");
@@ -2550,7 +2517,7 @@ fn shift_pushes_what_follows_a_file_that_grew() {
 #[test]
 fn shift_pushes_cumulatively_for_every_file_that_grows() {
   let source = ordered();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let (first, _) = extent_of(&source, "FIRST.BIN");
   let (second, _) = extent_of(&source, "SECOND.BIN");
@@ -2598,7 +2565,7 @@ fn shift_pushes_cumulatively_for_every_file_that_grows() {
 #[test]
 fn shift_keeps_a_file_that_shrank_where_it_was() {
   let source = ordered();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let rebuilt = encode_under(
     &replacing(&artifacts, "SECOND.BIN", vec![b'b'; BLOCK_SIZE]),
@@ -2629,7 +2596,7 @@ fn shift_keeps_a_file_that_shrank_where_it_was() {
 #[test]
 fn shift_moves_a_directory_and_every_reference_to_it() {
   let source = sample();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let before = regions_of(&source);
   let root = directory_blocks(&source)
@@ -2648,7 +2615,7 @@ fn shift_moves_a_directory_and_every_reference_to_it() {
     let name = format!("ADDED{index:02}.BIN");
 
     meta.file_order.push(name.clone());
-    extended.push(artifact(&name, b"x"));
+    extended.files.push(artifact(&name, b"x"));
   }
 
   let rebuilt = encode_under(&with_metadata(&extended, &meta), "shift");
@@ -2710,7 +2677,7 @@ fn shift_carries_the_records_that_describe_data_beyond_the_image() {
   let mut source = ordered();
   move_beyond_the_image(&mut source, "THIRD.BIN;1", 900, 4096);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let (first, _) = extent_of(&source, "FIRST.BIN");
   let (second, _) = extent_of(&source, "SECOND.BIN");
@@ -2753,7 +2720,7 @@ fn relocate_moves_the_one_file_that_no_longer_fits() {
     file("FIRST.BIN", &[b'a'; BLOCK_SIZE * 2]),
     file("SECOND.BIN", &[b'b'; BLOCK_SIZE * 2]),
   ]);
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let (first, _) = extent_of(&source, "FIRST.BIN");
   let (second, _) = extent_of(&source, "SECOND.BIN");
@@ -2792,7 +2759,7 @@ fn relocate_moves_the_one_file_that_no_longer_fits() {
 #[test]
 fn preserve_keeps_every_extent_where_it_is() {
   let source = ordered();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let (first, _) = extent_of(&source, "FIRST.BIN");
   let (second, _) = extent_of(&source, "SECOND.BIN");
@@ -2829,7 +2796,7 @@ fn preserve_keeps_every_extent_where_it_is() {
   room.extend(std::iter::repeat_n(0u8, BLOCK_SIZE * 4));
   move_beyond_the_image(&mut room, "THIRD.BIN;1", 27, 4096);
 
-  let room_artifacts = Iso9660.decode(&room, None).unwrap();
+  let room_artifacts = PlannerHarness.decode(&room, None).unwrap();
   let into_room = encode_under(
     &replacing(&room_artifacts, "THIRD.BIN", vec![b'c'; BLOCK_SIZE * 3]),
     "preserve",
@@ -2868,7 +2835,7 @@ fn shift_refuses_to_lengthen_an_image_whose_record_straddles_its_end() {
 
   move_beyond_the_image(&mut source, "THIRD.BIN;1", end - 1, 4096);
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   // Nothing grew, so nothing has to be re-laid out: the image comes back as it
   // was.
@@ -2897,7 +2864,7 @@ fn shift_refuses_to_lengthen_an_image_whose_record_straddles_its_end() {
 #[test]
 fn refuses_a_move_while_a_second_copy_of_the_path_tables_is_there() {
   let source = sample();
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let mut meta = metadata(&artifacts);
   meta.layout.path_table.optional_l_sector = 1;
@@ -2939,7 +2906,7 @@ fn shift_writes_a_file_relocate_refuses_to_move_for_its_system_use_area() {
     return;
   };
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   let (lower, _) = extent_of(&source, "LOWER.BIN");
   let (zulu, _) = extent_of(&source, "ZULU.BIN");
@@ -3156,11 +3123,11 @@ fn refuses_to_change_an_image_holding_a_second_primary_descriptor() {
     }
   }
 
-  let artifacts = Iso9660.decode(&source, None).unwrap();
+  let artifacts = PlannerHarness.decode(&source, None).unwrap();
 
   // The second primary's bytes come back unchanged, so an image nothing
   // changed in still rebuilds byte for byte.
-  let rebuilt = Iso9660.encode(Vec::new(), &artifacts, None).unwrap();
+  let rebuilt = PlannerHarness.encode(&artifacts, None).unwrap();
 
   assert_same(
     &rebuilt,
@@ -3170,12 +3137,8 @@ fn refuses_to_change_an_image_holding_a_second_primary_descriptor() {
 
   // But a change would leave its tree stating where each file used to sit, so
   // it is refused rather than written.
-  let err = Iso9660
-    .encode(
-      Vec::new(),
-      &replacing(&artifacts, "Z.BIN", vec![b'z'; 9000]),
-      None,
-    )
+  let err = PlannerHarness
+    .encode(&replacing(&artifacts, "Z.BIN", vec![b'z'; 9000]), None)
     .unwrap_err()
     .to_string();
 
@@ -3197,7 +3160,7 @@ fn round_trips_whatever_file_structure_version_the_descriptor_declares() {
     // BP 882 of the primary descriptor: 16 * 2048 + 881.
     source[DESCRIPTOR_START + 881] = version;
 
-    let artifacts = Iso9660.decode(&source, None).unwrap();
+    let artifacts = PlannerHarness.decode(&source, None).unwrap();
     let declared = metadata(&artifacts).layout.primary.file_structure_version;
 
     assert_eq!(
@@ -3205,21 +3168,7 @@ fn round_trips_whatever_file_structure_version_the_descriptor_declares() {
       "the metadata should record version {version}"
     );
 
-    let json = std::str::from_utf8(&artifacts[0].data).unwrap();
-
-    if version == 1 {
-      assert!(
-        !json.contains("file_structure_version"),
-        "the usual version should stay in the default, leaving the metadata as it always read"
-      );
-    } else {
-      assert!(
-        json.contains(&format!("\"file_structure_version\": {version}")),
-        "metadata declaring version {version} should record it: {json}"
-      );
-    }
-
-    let rebuilt = Iso9660.encode(Vec::new(), &artifacts, None).unwrap();
+    let rebuilt = PlannerHarness.encode(&artifacts, None).unwrap();
 
     assert_same(
       &rebuilt,
@@ -3236,7 +3185,7 @@ fn round_trips_whatever_file_structure_version_the_descriptor_declares() {
 /// allocation — only draw the refusal.
 #[test]
 fn refuses_a_layout_whose_directories_lie_past_the_image() {
-  let artifacts = Iso9660.decode(&sample(), None).unwrap();
+  let artifacts = PlannerHarness.decode(&sample(), None).unwrap();
 
   let mut meta = metadata(&artifacts);
 
@@ -3253,8 +3202,8 @@ fn refuses_a_layout_whose_directories_lie_past_the_image() {
 
   own.extent = 100;
 
-  let err = Iso9660
-    .encode(Vec::new(), &with_metadata(&artifacts, &meta), None)
+  let err = PlannerHarness
+    .encode(&with_metadata(&artifacts, &meta), None)
     .unwrap_err()
     .to_string();
 

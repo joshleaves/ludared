@@ -121,7 +121,7 @@ A `Rebuild` codec consumes ALL of its input, so it is the only _decode_ that can
 
 - [x] `std/generic/split` - Turn a single blob into mulitple blobs
 - [x] `std/nintendo/3ds/container/cci` - Split a Nintendo 3DS CCI (NCSD) cartridge image into its NCCH partitions
-- [x] `std/nintendo/3ds/container/cia` - Split a Nintendo 3DS CIA installable package into certificates, ticket, TMD and contents
+- [x] `std/nintendo/3ds/container/cia` - Extract the contents of a Nintendo 3DS CIA installable package; use the original for surrounding sections
 - [x] `std/nintendo/3ds/container/cfa` - Extract a Nintendo 3DS CFA non-executable NCCH container
 - [x] `std/nintendo/3ds/container/cxi` - Extract a Nintendo 3DS CXI executable NCCH container
 - [x] `std/nintendo/3ds/internal/exefs` - Extract a Nintendo 3DS ExeFS executable filesystem

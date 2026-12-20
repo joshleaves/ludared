@@ -61,6 +61,35 @@ pub struct Mode1CodecArgs {
 
 impl LudaredCodecArgs for Mode1CodecArgs {}
 
+fn logical_from_raw(mut pristine: Vec<u8>) -> Result<Vec<u8>, CodecError> {
+  if !pristine.len().is_multiple_of(RAW_SECTOR_SIZE) {
+    return Err(CodecError::Message(
+      "Input size is not a multiple of 2352".into(),
+    ));
+  }
+  let sectors = pristine.len() / RAW_SECTOR_SIZE;
+  for index in 0..sectors {
+    let start = index * RAW_SECTOR_SIZE;
+    if pristine[start..start + 12] != CDROM_SECTOR_MAGIC {
+      return Err(CodecError::Message(format!(
+        "Invalid sync pattern in sector {index}"
+      )));
+    }
+    if pristine[start + 15] != MODE1 {
+      return Err(CodecError::Message(format!(
+        "Expected MODE1 sector at {index}, found mode {}",
+        pristine[start + 15]
+      )));
+    }
+    pristine.copy_within(
+      start + 16..start + 16 + USER_SECTOR_SIZE,
+      index * USER_SECTOR_SIZE,
+    );
+  }
+  pristine.truncate(sectors * USER_SECTOR_SIZE);
+  Ok(pristine)
+}
+
 fn encode_sector(
   frame: u32,
   data: &[u8],
@@ -207,7 +236,7 @@ impl Codec for Mode1 {
   )]
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
@@ -216,7 +245,7 @@ impl Codec for Mode1 {
       CdRomFileSystem::Raw => artifacts,
       CdRomFileSystem::Iso9660 => &[DecodedArtifact {
         name: "data.bin".to_owned(),
-        data: Iso9660.encode(vec![], artifacts, args)?,
+        data: Iso9660.encode(logical_from_raw(pristine)?, artifacts, args)?,
       }],
     };
 
@@ -403,5 +432,42 @@ mod tests {
     let decoded = codec.decode(&encoded, None).unwrap();
 
     assert_eq!(decoded[0].data, artifacts[0].data);
+  }
+
+  #[test]
+  fn iso_preset_rebuilds_from_the_raw_pristine_track() {
+    let iso = include_bytes!(concat!(
+      env!("CARGO_MANIFEST_DIR"),
+      "/src/testing/fixtures/cdrom/iso9660_golden.iso"
+    ));
+    let raw = Mode1
+      .encode(
+        Vec::new(),
+        &[DecodedArtifact {
+          name: "data.bin".to_owned(),
+          data: iso.to_vec(),
+        }],
+        None,
+      )
+      .unwrap();
+    let args = r#"{"filesystem":"iso9660"}"#;
+    let mut files = Mode1.decode(&raw, Some(args)).unwrap();
+    assert!(files.iter().all(|artifact| artifact.name != "ISO9660.json"));
+    assert_eq!(Mode1.encode(raw.clone(), &files, Some(args)).unwrap(), raw);
+    files
+      .iter_mut()
+      .find(|file| file.name == "DATA.BIN")
+      .unwrap()
+      .data = vec![0xA5; 5000];
+    let rebuilt = Mode1.encode(raw, &files, Some(args)).unwrap();
+    let decoded = Mode1.decode(&rebuilt, Some(args)).unwrap();
+    assert_eq!(
+      decoded
+        .iter()
+        .find(|file| file.name == "DATA.BIN")
+        .unwrap()
+        .data,
+      vec![0xA5; 5000]
+    );
   }
 }

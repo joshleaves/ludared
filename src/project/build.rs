@@ -939,19 +939,13 @@ mod tests {
   }
 
   #[test]
-  fn records_the_metadata_before_the_files() {
+  fn records_only_the_files() {
     let (fixture, source) = iso_project();
 
-    // What the rebuild relies on is the metadata leading the artifacts the
-    // manifest recorded, which is what `decode` returning it first buys.
     let outputs = &fixture.project.manifest.decodes[&source][0].outputs;
 
     assert_eq!(
-      outputs[0], "ISO9660.json",
-      "the metadata should be recorded first"
-    );
-    assert_eq!(
-      &outputs[1..],
+      outputs.iter().map(String::as_str).collect::<Vec<_>>(),
       [
         "Z.BIN",
         "A/FIRST.BIN"

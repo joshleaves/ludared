@@ -3,8 +3,6 @@
 use crate::codecs::Codec;
 use crate::codecs::DecodedArtifact;
 use crate::codecs::nintendo::n3ds::container::cci::N3dsCci;
-use crate::codecs::nintendo::n3ds::container::cci::metadata::METADATA_NAME;
-use crate::codecs::nintendo::n3ds::container::cci::metadata::NcsdMetadata;
 use crate::codecs::nintendo::n3ds::container::cci::metadata::partition_name;
 use crate::testing::codecs::e2e::BitExactFixture;
 use crate::testing::codecs::e2e::CodecE2E;
@@ -22,17 +20,7 @@ const REBUILT_SHA256: &str = "543a0b2fba6949d5941261a289742113de86bee83d9a7c13c9
 const MODIFIED_REBUILT_SHA256: &str =
   "00c022a35eca1400bc02837e14f11f2a8ac141b8a0d47791791104f209c07dc5";
 
-const ARTIFACTS: [(&str, usize, &str); 5] = [
-  (
-    "NCSD.json",
-    1467,
-    "fdcb174cb0f729e28c3da7b55db9ea8c2e615df532dbb04d61d4a782eb6fa9b5",
-  ),
-  (
-    "cardinfo.bin",
-    0x3E00,
-    "cbc22f891cfbb9bbc70de30ce89b0d77e2a71d5343f93b7e51756f5dd9456970",
-  ),
+const ARTIFACTS: [(&str, usize, &str); 2] = [
   (
     "partition0.ncch",
     0x2000,
@@ -42,11 +30,6 @@ const ARTIFACTS: [(&str, usize, &str); 5] = [
     "partition1.ncch",
     0x4000,
     "d787991206e11e6fce6d9d3b8d72ce33f729ff6a4933e432ef90674e1414b0d0",
-  ),
-  (
-    "trailer.bin",
-    0x2000,
-    "459ff52e3cd5e24d71acfa09fc52384415f63424f1b73b84e65e2e2c812ea218",
   ),
 ];
 
@@ -65,18 +48,6 @@ fn grown_artifacts() -> Vec<DecodedArtifact> {
     .expect("partition 0 should exist");
 
   partition.data.extend(std::iter::repeat_n(0xA5, 0x800));
-
-  let metadata_artifact = artifacts
-    .iter_mut()
-    .find(|artifact| artifact.name == METADATA_NAME)
-    .expect("NCSD metadata should exist");
-
-  let mut metadata =
-    NcsdMetadata::from_json(&metadata_artifact.data).expect("NCSD metadata should parse");
-
-  metadata.image_size = 0x64;
-
-  metadata_artifact.data = metadata.to_json().expect("NCSD metadata should serialize");
 
   artifacts
 }
@@ -115,12 +86,14 @@ impl CodecE2E for N3dsCciE2E {
       EncodeGoldenFixture {
         name: "canonical",
         artifacts: decode(),
+        pristine: SOURCE.to_vec(),
         args: None,
         expected_sha256: REBUILT_SHA256,
       },
       EncodeGoldenFixture {
         name: "grown partition 0",
         artifacts: grown_artifacts(),
+        pristine: SOURCE.to_vec(),
         args: None,
         expected_sha256: MODIFIED_REBUILT_SHA256,
       },

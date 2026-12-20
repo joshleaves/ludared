@@ -29,8 +29,9 @@ fn fixture(
     name,
     artifacts: vec![DecodedArtifact {
       name: "DECOMPRESSED".into(),
-      data,
+      data: data.clone(),
     }],
+    pristine: data,
     args: Some(args),
     expected_sha256,
   }

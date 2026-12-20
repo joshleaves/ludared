@@ -35,12 +35,7 @@ const MODIFIED_REBUILT_SHA256: &str =
 /// the image. Every file's hash is the hash of the source bytes `mkisofs`
 /// wrote into the fixture, computed from those sources rather than from a run
 /// of this codec; `README.md` lists the same values.
-const ARTIFACTS: [(&str, usize, &str); 10] = [
-  (
-    "ISO9660.json",
-    5744,
-    "6aceb2c684325d4735e8cfa92e1623377b4a9764400415df60d65e5e8870a3ac",
-  ),
+const ARTIFACTS: [(&str, usize, &str); 9] = [
   (
     "DATA.BIN",
     1000,
@@ -141,12 +136,14 @@ impl CodecE2E for Iso9660E2E {
       EncodeGoldenFixture {
         name: "canonical",
         artifacts: decode(),
+        pristine: SOURCE.to_vec(),
         args: None,
         expected_sha256: REBUILT_SHA256,
       },
       EncodeGoldenFixture {
         name: "grown DATA.BIN",
         artifacts: grown_artifacts(),
+        pristine: SOURCE.to_vec(),
         args: None,
         expected_sha256: MODIFIED_REBUILT_SHA256,
       },

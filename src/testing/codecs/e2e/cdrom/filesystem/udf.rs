@@ -18,12 +18,7 @@ const REBUILT_SHA256: &str = "2f5e6c4d7770f66be4e6967ce1d755d179071cae26776acb06
 const GROWN_REBUILT_SHA256: &str =
   "4975ba8d610147cf7e9fc6fa36a0b31fec862d72eb7aaa13b3ab241575ebfe92";
 
-const ARTIFACTS: [(&str, usize, &str); 3] = [
-  (
-    "UDF.json",
-    369593,
-    "7928bf917cd7dac153d500a03b7f49e8c5cba5b92e5921de89f7d14c98470895",
-  ),
+const ARTIFACTS: [(&str, usize, &str); 2] = [
   (
     "DATA.BIN",
     1000,
@@ -86,12 +81,14 @@ impl CodecE2E for UdfE2E {
       EncodeGoldenFixture {
         name: "canonical UDF bridge",
         artifacts: decode(),
+        pristine: SOURCE.to_vec(),
         args: None,
         expected_sha256: REBUILT_SHA256,
       },
       EncodeGoldenFixture {
         name: "grown DATA.BIN within its reserved block",
         artifacts: grown_artifacts(),
+        pristine: SOURCE.to_vec(),
         args: None,
         expected_sha256: GROWN_REBUILT_SHA256,
       },

@@ -1,14 +1,10 @@
-//! UDF metadata and validation for the rebuild artifact.
-use serde::Deserialize;
-use serde::Serialize;
+//! UDF layout and validation.
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use crate::codecs::cdrom::common::BLOCK_SIZE;
-use crate::codecs::cdrom::common::Hex;
-use crate::codecs::errors::CodecError;
 
-pub(super) const METADATA_NAME: &str = "UDF.json";
+use crate::codecs::errors::CodecError;
 
 pub(super) fn validate_metadata(metadata: &Metadata) -> Result<(), CodecError> {
   if metadata.image_len == 0 || !metadata.image_len.is_multiple_of(BLOCK_SIZE) {
@@ -17,26 +13,13 @@ pub(super) fn validate_metadata(metadata: &Metadata) -> Result<(), CodecError> {
       metadata.image_len
     )));
   }
-  if metadata.bridge.is_some() && !metadata.opaque.is_empty() {
-    return Err(CodecError::Message(
-      "UDF Bridge metadata must keep opaque image bytes in its ISO 9660 metadata artifact"
-        .to_owned(),
-    ));
-  }
-
   let mut artifact_names = BTreeSet::new();
   let mut aliases = BTreeMap::new();
   let mut file_entries = BTreeMap::new();
   let mut allocations = Vec::new();
-  let mut logical_data = Vec::new();
+
   for file in &metadata.files {
     validate_artifact_path(&file.artifact)?;
-    if file.artifact == METADATA_NAME {
-      return Err(CodecError::Message(format!(
-        "UDF file artifact '{}' conflicts with the metadata artifact",
-        file.artifact
-      )));
-    }
     if !artifact_names.insert(file.artifact.as_str()) {
       return Err(CodecError::Message(format!(
         "UDF metadata describes duplicate artifact '{}'",
@@ -73,25 +56,6 @@ pub(super) fn validate_metadata(metadata: &Metadata) -> Result<(), CodecError> {
           )));
         }
         allocations.push((extent.offset, end, file.artifact.as_str()));
-      }
-
-      let mut remaining = file.length;
-      for extent in &file.extents {
-        let length = remaining.min(extent.length);
-        if length > 0 {
-          let end = extent
-            .offset
-            .checked_add(length as u64)
-            .ok_or_else(|| CodecError::Message("UDF file data range overflows".to_owned()))?;
-          logical_data.push((extent.offset, end, file.artifact.as_str()));
-          remaining -= length;
-        }
-      }
-      if remaining != 0 {
-        return Err(CodecError::Message(format!(
-          "UDF file '{}' has {remaining} bytes without allocated extents",
-          file.artifact
-        )));
       }
     } else if metadata.bridge.is_none() {
       return Err(CodecError::Message(format!(
@@ -156,63 +120,6 @@ pub(super) fn validate_metadata(metadata: &Metadata) -> Result<(), CodecError> {
     }
   }
 
-  let mut opaque_ranges = Vec::with_capacity(metadata.opaque.len());
-  for run in &metadata.opaque {
-    let end = run
-      .offset
-      .checked_add(run.data.len() as u64)
-      .ok_or_else(|| CodecError::Message("UDF opaque range overflows".to_owned()))?;
-    if end > metadata.image_len as u64 {
-      return Err(CodecError::Message(format!(
-        "UDF opaque range ends at byte {end}, past the {}-byte image",
-        metadata.image_len
-      )));
-    }
-    opaque_ranges.push((run.offset, end));
-  }
-  opaque_ranges.sort_unstable();
-  for pair in opaque_ranges.windows(2) {
-    if pair[0].1 > pair[1].0 {
-      return Err(CodecError::Message(
-        "UDF metadata contains overlapping opaque byte ranges".to_owned(),
-      ));
-    }
-  }
-  for (start, end, name) in &logical_data {
-    if opaque_ranges
-      .iter()
-      .any(|(opaque_start, opaque_end)| start < opaque_end && opaque_start < end)
-    {
-      return Err(CodecError::Message(format!(
-        "UDF file data for '{name}' is duplicated in opaque metadata"
-      )));
-    }
-  }
-
-  if metadata.bridge.is_none() {
-    let mut ranges = opaque_ranges
-      .into_iter()
-      .map(|(start, end)| (start, end, "opaque"))
-      .chain(logical_data)
-      .collect::<Vec<_>>();
-    ranges.sort_unstable_by_key(|range| range.0);
-    let mut cursor = 0u64;
-    for (start, end, name) in ranges {
-      if start != cursor {
-        return Err(CodecError::Message(format!(
-          "Standalone UDF metadata has a gap or overlap before {name} at byte {start}"
-        )));
-      }
-      cursor = end;
-    }
-    if cursor != metadata.image_len as u64 {
-      return Err(CodecError::Message(format!(
-        "Standalone UDF metadata covers {cursor} bytes, but the image has {}",
-        metadata.image_len
-      )));
-    }
-  }
-
   if let Some(bridge) = &metadata.bridge {
     for iso_file in &bridge.iso_files {
       let Some(file) = metadata
@@ -255,23 +162,22 @@ pub(super) fn validate_artifact_path(path: &str) -> Result<(), CodecError> {
   Ok(())
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(super) struct Metadata {
-  pub(super) version: u8,
   pub(super) image_len: usize,
   pub(super) revision: u16,
   pub(super) bridge: Option<BridgeMetadata>,
   pub(super) files: Vec<FileLayout>,
-  pub(super) opaque: Vec<OpaqueRun>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(super) struct BridgeMetadata {
-  pub(super) iso_metadata: Vec<u8>,
+  /// Keep the ISO directories fixed when a shift would invalidate UDF references.
+  pub(super) use_udf_layout: bool,
   pub(super) iso_files: Vec<IsoFileLayout>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(super) struct IsoFileLayout {
   pub(super) name: String,
   pub(super) extent: u64,
@@ -279,7 +185,7 @@ pub(super) struct IsoFileLayout {
   pub(super) artifact: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone)]
 pub(super) struct FileLayout {
   pub(super) artifact: String,
   pub(super) aliases: Vec<String>,
@@ -289,14 +195,8 @@ pub(super) struct FileLayout {
   pub(super) iso_name: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct DataExtent {
   pub(super) offset: u64,
   pub(super) length: usize,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub(super) struct OpaqueRun {
-  pub(super) offset: u64,
-  pub(super) data: Hex,
 }

@@ -6,9 +6,6 @@
 //! Shared NCCH-engine E2E properties exercised through the CXI codec.
 
 use crate::codecs::nintendo::n3ds::container::cxi::N3dsCxi;
-use crate::codecs::nintendo::n3ds::container::ncch::metadata::{
-  METADATA_NAME, NcchMetadata, NcchVariableSectionKind,
-};
 use crate::codecs::{Codec, DecodedArtifact};
 use crate::testing::codecs::e2e::{
   BitExactFixture, CodecE2E, DecodeGoldenFixture, EncodeGoldenFixture, ExpectedArtifact,
@@ -30,12 +27,7 @@ const GROWN_ROMFS_SHA256: &str = "0fee854e6e4ab625234917952bc858a73c0e702c2a7a5f
 /// The decode of the fixture, recorded by name, size and SHA-256. The region
 /// hashes come from `nintendo_3ds_ncch.py`, which computes them from the
 /// documented coverage; the metadata entry pins this codec's own JSON layout.
-const ARTIFACTS: [(&str, usize, &str); 7] = [
-  (
-    "NCCH.json",
-    2649,
-    "b9973933d18ae52006847f353b79d249cae68562c11caf1ad05ad19e73961786",
-  ),
+const ARTIFACTS: [(&str, usize, &str); 6] = [
   (
     "exheader.bin",
     1024,
@@ -95,8 +87,7 @@ fn replaced_exefs() -> Vec<DecodedArtifact> {
   artifacts
 }
 
-/// The fixture rebuilt with its RomFS grown by four media units and the declared
-/// size raised to fit, the one metadata change the case makes.
+/// The fixture rebuilt with its RomFS grown by four media units.
 fn grown_romfs() -> Vec<DecodedArtifact> {
   let mut artifacts = decode();
 
@@ -106,19 +97,6 @@ fn grown_romfs() -> Vec<DecodedArtifact> {
     .expect("RomFS should exist")
     .data
     .extend(pattern(0xA5, 0x800));
-
-  let metadata = artifacts
-    .iter_mut()
-    .find(|artifact| artifact.name == METADATA_NAME)
-    .expect("metadata should exist");
-  let mut parsed = NcchMetadata::from_json(&metadata.data).expect("metadata should serialize");
-  parsed.content_size += 4;
-  for section in &mut parsed.variable_sections {
-    if section.kind == NcchVariableSectionKind::Romfs {
-      section.size_available += 0x800;
-    }
-  }
-  metadata.data = parsed.to_json().expect("metadata should serialize");
 
   artifacts
 }
@@ -157,18 +135,21 @@ impl CodecE2E for NcchEngineE2E {
       EncodeGoldenFixture {
         name: "canonical",
         artifacts: decode(),
+        pristine: SOURCE.to_vec(),
         args: None,
         expected_sha256: REBUILT_SHA256,
       },
       EncodeGoldenFixture {
         name: "replaced ExeFS",
         artifacts: replaced_exefs(),
+        pristine: SOURCE.to_vec(),
         args: None,
         expected_sha256: REPLACED_EXEFS_SHA256,
       },
       EncodeGoldenFixture {
         name: "grown RomFS",
         artifacts: grown_romfs(),
+        pristine: SOURCE.to_vec(),
         args: None,
         expected_sha256: GROWN_ROMFS_SHA256,
       },

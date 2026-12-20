@@ -8,8 +8,7 @@ use crate::codecs::errors::CodecError;
 use serde::Deserialize;
 use serde::Serialize;
 
-/// Every file artifact of these codecs lives under this prefix, leaving the
-/// top level free for the metadata artifact.
+/// Prefix for archive members.
 pub(crate) const FILES_PREFIX: &str = "files/";
 
 /// Byte order of a Nintendo archive, selected by its BOM.

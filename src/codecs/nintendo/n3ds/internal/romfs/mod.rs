@@ -23,20 +23,19 @@ use crate::codecs::nintendo::n3ds::common::{align_up, hex_field};
 use crate::codecs::{Codec, CodecHandlingConfidence, CodecKind, DecodedArtifact, LudaredCodecArgs};
 use log::debug;
 use log::trace;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::romfs_source;
 
 const CODEC_ID: &str = "std/nintendo/3ds/internal/romfs";
 const CODEC_NAME: &str = "Nintendo 3DS RomFS";
 const CODEC_DESC: &str = r#"Nintendo 3DS RomFS (Read-Only Filesystem)
 
-Extracts a RomFS image into:
-- RomFS.json: IVFC header fields, hash-table sizes and the file tree with the
-  original entry order and data offsets, so an unmodified rebuild stays
-  byte-identical.
-- One artifact per file, under files/ with its full path.
+Extracts one artifact per file under files/. The pristine supplies the IVFC
+parameters, directory tree, entry order and original data offsets.
 
 Rebuilding recomputes the metadata tables, the name hash tables and the whole
 IVFC hash tree from the artifact bytes, using the makerom layout rules. The
@@ -45,8 +44,7 @@ a file changes size the data area is laid out again, sequentially on 16-byte
 boundaries. The rebuild is byte-exact for makerom-built images.
 
 Entry names are UTF-16; names that are not valid UTF-16 keep their raw bytes
-in RomFS.json. Edited trees keep working: links, tables and hashes follow the
-metadata.
+in the pristine and use safe artifact paths.
 
 No arguments.
 "#;
@@ -67,7 +65,6 @@ const FILE_ENTRY_FIXED: usize = 0x20;
 const UNUSED_ENTRY: u32 = 0xFFFFFFFF;
 const DATA_ALIGN: u64 = 0x10;
 const HASH_SIZE_BYTES: usize = 0x20;
-const METADATA_NAME: &str = "RomFS.json";
 const FILES_PREFIX: &str = "files/";
 
 pub(crate) struct N3dsRomFs;
@@ -78,8 +75,7 @@ pub(crate) struct N3dsRomFsCodecArgs {}
 
 impl LudaredCodecArgs for N3dsRomFsCodecArgs {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LevelMetadata {
   logical_offset: u64,
   hash_data_size: u64,
@@ -87,32 +83,27 @@ struct LevelMetadata {
   reserved: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DirMetadata {
   /// Full path of the parent directory ("" for the root's children).
   parent: String,
   /// UTF-8 view of the UTF-16 name ("" for the root).
   name: String,
   /// Raw UTF-16 bytes when they do not round-trip through UTF-8.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   name_raw: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct FileMetadata {
   parent: String,
   name: String,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   name_raw: Option<String>,
   /// Offset within the file data area, as decoded.
   data_offset: u64,
   size: u64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct RomfsMetadata {
   magic_id: u32,
   master_hash_size: u32,
@@ -122,28 +113,13 @@ struct RomfsMetadata {
   /// Levels 1, 2 and 3, in that order.
   levels: [LevelMetadata; LEVEL_COUNT],
   /// Hash bucket counts; absent means the makerom rule over the entry count.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   dir_hash_buckets: Option<u32>,
   /// See `dir_hash_buckets`.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   file_hash_buckets: Option<u32>,
   /// Directories in physical table order; the first entry is the root.
   directories: Vec<DirMetadata>,
   /// Files in physical table order.
   files: Vec<FileMetadata>,
-}
-
-impl RomfsMetadata {
-  fn to_json(&self) -> Result<Vec<u8>, CodecError> {
-    serde_json::to_vec_pretty(self)
-      .map_err(|err| CodecError::Message(format!("Could not write the RomFS metadata: {err}")))
-  }
-
-  fn from_json(json: &[u8]) -> Result<Self, CodecError> {
-    serde_json::from_slice(json).map_err(|err| {
-      CodecError::Message(format!("Could not read the RomFS metadata artifact: {err}"))
-    })
-  }
 }
 
 /// A parsed directory or file metadata entry, before tree interpretation.
@@ -528,63 +504,12 @@ fn hash_level(data: &[u8], block_size: u64) -> Result<Vec<u8>, CodecError> {
   Ok(out)
 }
 
-impl Codec for N3dsRomFs {
-  fn id(&self) -> &str {
-    CODEC_ID
-  }
-
-  fn name(&self) -> &str {
-    CODEC_NAME
-  }
-
-  fn description(&self) -> &str {
-    CODEC_DESC
-  }
-
-  fn kind(&self) -> CodecKind {
-    CodecKind::Rebuild
-  }
-
-  fn can_handle(&self, data: &[u8]) -> Result<CodecHandlingConfidence, CodecError> {
-    let Ok(header) = parse_ivfc(data) else {
-      return Ok(CodecHandlingConfidence::No);
-    };
-    if header.magic_id != 0x10000
-      || header
-        .levels
-        .iter()
-        .any(|level| level.block_size_log2 >= 32)
-    {
-      return Ok(CodecHandlingConfidence::No);
-    }
-    // The level 3 region must hold a readable filesystem header.
-    let Ok(level3) = header.level(2) else {
-      return Ok(CodecHandlingConfidence::No);
-    };
-    let Some(l3) = data.get(level3) else {
-      return Ok(CodecHandlingConfidence::No);
-    };
-    if l3.len() < L3_HEADER_SIZE {
-      return Ok(CodecHandlingConfidence::No);
-    }
-    let Ok(header_length) = u32_le(l3, 0) else {
-      return Ok(CodecHandlingConfidence::No);
-    };
-    if header_length as usize != L3_HEADER_SIZE {
-      return Ok(CodecHandlingConfidence::No);
-    }
-    if header.logical_layout_matches()? {
-      Ok(CodecHandlingConfidence::Certain)
-    } else {
-      Ok(CodecHandlingConfidence::Likely)
-    }
-  }
-
-  fn decode_name(&self, _: Option<&str>) -> Result<String, CodecError> {
-    Ok("romfs".to_owned())
-  }
-
-  fn decode(&self, data: &[u8], args: Option<&str>) -> Result<Vec<DecodedArtifact>, CodecError> {
+impl N3dsRomFs {
+  fn parse(
+    data: &[u8],
+    args: Option<&str>,
+    mut outputs: Option<&mut Vec<DecodedArtifact>>,
+  ) -> Result<RomfsMetadata, CodecError> {
     trace!("Decoding Nintendo 3DS RomFS image");
     let _args = N3dsRomFsCodecArgs::from_args(args)?;
 
@@ -800,7 +725,6 @@ impl Codec for N3dsRomFs {
       .collect();
     validate_file_paths(artifact_paths.iter().map(String::as_str))?;
 
-    let mut artifacts = Vec::with_capacity(files.len() + 1);
     let mut file_metadata = Vec::with_capacity(files.len());
     for (parent, name, name_raw, data_offset_value, data_size) in file_names {
       let relative = usize::try_from(data_offset_value).map_err(|_| {
@@ -832,10 +756,12 @@ impl Codec for N3dsRomFs {
       } else {
         format!("{parent}/{name}")
       };
-      artifacts.push(DecodedArtifact {
-        name: format!("{FILES_PREFIX}{path}"),
-        data: bytes.to_vec(),
-      });
+      if let Some(artifacts) = outputs.as_mut() {
+        artifacts.push(DecodedArtifact {
+          name: format!("{FILES_PREFIX}{path}"),
+          data: bytes.to_vec(),
+        });
+      }
       file_metadata.push(FileMetadata {
         parent,
         name,
@@ -863,36 +789,13 @@ impl Codec for N3dsRomFs {
       files: file_metadata,
     };
 
-    artifacts.insert(
-      0,
-      DecodedArtifact {
-        name: METADATA_NAME.to_owned(),
-        data: metadata.to_json()?,
-      },
-    );
-    Ok(artifacts)
+    Ok(metadata)
   }
 
-  fn encode(
-    &self,
-    _: Vec<u8>,
-    artifacts: &[DecodedArtifact],
-    args: Option<&str>,
+  fn rebuild(
+    metadata: &RomfsMetadata,
+    file_artifacts: &[DecodedArtifact],
   ) -> Result<Vec<u8>, CodecError> {
-    trace!("Encoding Nintendo 3DS RomFS image");
-    let _args = N3dsRomFsCodecArgs::from_args(args)?;
-
-    let (metadata_artifact, file_artifacts) = artifacts.split_first().ok_or_else(|| {
-      CodecError::Message(format!("Expected a {METADATA_NAME} artifact, found none"))
-    })?;
-    if metadata_artifact.name != METADATA_NAME {
-      return Err(CodecError::Message(format!(
-        "Expected the first artifact to be {METADATA_NAME}, found {}",
-        metadata_artifact.name
-      )));
-    }
-    let metadata = RomfsMetadata::from_json(&metadata_artifact.data)?;
-
     if metadata.directories.is_empty()
       || !metadata.directories[0].name.is_empty()
       || !metadata.directories[0].parent.is_empty()
@@ -1457,5 +1360,79 @@ impl Codec for N3dsRomFs {
       .copy_from_slice(&master);
 
     Ok(image)
+  }
+}
+
+impl Codec for N3dsRomFs {
+  fn id(&self) -> &str {
+    CODEC_ID
+  }
+
+  fn name(&self) -> &str {
+    CODEC_NAME
+  }
+
+  fn description(&self) -> &str {
+    CODEC_DESC
+  }
+
+  fn kind(&self) -> CodecKind {
+    CodecKind::Rebuild
+  }
+
+  fn can_handle(&self, data: &[u8]) -> Result<CodecHandlingConfidence, CodecError> {
+    let Ok(header) = parse_ivfc(data) else {
+      return Ok(CodecHandlingConfidence::No);
+    };
+    if header.magic_id != 0x10000
+      || header
+        .levels
+        .iter()
+        .any(|level| level.block_size_log2 >= 32)
+    {
+      return Ok(CodecHandlingConfidence::No);
+    }
+    // The level 3 region must hold a readable filesystem header.
+    let Ok(level3) = header.level(2) else {
+      return Ok(CodecHandlingConfidence::No);
+    };
+    let Some(l3) = data.get(level3) else {
+      return Ok(CodecHandlingConfidence::No);
+    };
+    if l3.len() < L3_HEADER_SIZE {
+      return Ok(CodecHandlingConfidence::No);
+    }
+    let Ok(header_length) = u32_le(l3, 0) else {
+      return Ok(CodecHandlingConfidence::No);
+    };
+    if header_length as usize != L3_HEADER_SIZE {
+      return Ok(CodecHandlingConfidence::No);
+    }
+    if header.logical_layout_matches()? {
+      Ok(CodecHandlingConfidence::Certain)
+    } else {
+      Ok(CodecHandlingConfidence::Likely)
+    }
+  }
+
+  fn decode_name(&self, _: Option<&str>) -> Result<String, CodecError> {
+    Ok("romfs".to_owned())
+  }
+
+  fn decode(&self, data: &[u8], args: Option<&str>) -> Result<Vec<DecodedArtifact>, CodecError> {
+    let mut files = Vec::new();
+    Self::parse(data, args, Some(&mut files))?;
+    Ok(files)
+  }
+
+  fn encode(
+    &self,
+    pristine: Vec<u8>,
+    artifacts: &[DecodedArtifact],
+    args: Option<&str>,
+  ) -> Result<Vec<u8>, CodecError> {
+    let metadata = Self::parse(&pristine, args, None)?;
+    drop(pristine);
+    Self::rebuild(&metadata, artifacts)
   }
 }

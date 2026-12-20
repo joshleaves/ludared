@@ -10,14 +10,34 @@ use crate::codecs::LudaredCodecArgs;
 use crate::codecs::errors::CodecError;
 use metadata::BLOCK_SIZE;
 use metadata::IsoMetadata;
-use metadata::METADATA_NAME;
 use volume::DESCRIPTOR_SECTOR;
 use volume::DESCRIPTOR_TYPE_PRIMARY;
 use volume::STANDARD_IDENTIFIER;
 
+pub(crate) struct IsoFile<'a> {
+  pub(crate) name: &'a str,
+  pub(crate) data: std::borrow::Cow<'a, [u8]>,
+}
+
+impl<'a> From<&'a DecodedArtifact> for IsoFile<'a> {
+  fn from(file: &'a DecodedArtifact) -> Self {
+    Self {
+      name: &file.name,
+      data: file.data.as_slice().into(),
+    }
+  }
+}
+
 pub(crate) mod metadata;
 mod rebuild;
 pub(crate) mod volume;
+
+#[derive(Clone, Copy)]
+pub(crate) struct OpaqueMove {
+  pub(crate) old: u64,
+  pub(crate) new: u64,
+  pub(crate) length: usize,
+}
 
 #[cfg(test)]
 mod tests;
@@ -26,10 +46,9 @@ const CODEC_ID: &str = "std/cdrom/filesystem/iso9660";
 const CODEC_NAME: &str = "ISO 9660 CD-ROM image";
 const CODEC_DESC: &str = r#"ISO 9660 CD-ROM image codec
 
-Extracts the files of an ISO 9660 image, preserving its directory hierarchy,
-alongside an ISO9660.json artifact describing the image's layout: the Volume
-Identifier it carries, where each of its structures sits, and where every file
-lies on the disc.
+Extracts the files of an ISO 9660 image, preserving its directory hierarchy.
+The pristine image supplies its Volume Identifier, structures and file layout
+when rebuilding.
 
 Reassembling follows that layout rather than laying the files out again. Every
 file goes back in the blocks it held, every directory keeps the records it held
@@ -42,21 +61,10 @@ Images are read and written as plain ISO 9660 in 2048-byte logical blocks. The
 codec works on the logical image; converting to and from the 2352-byte sectors
 of a raw disc image is the Mode 1/2352 codec's business.
 
-What the layout records
-
-The metadata is never a file of the image, and is always the first artifact a
-decode produces, which is where a rebuild looks for it.
-
-Its file_order must name every file artifact exactly once, and the layout must
-describe every file the image holds: a file added to or removed from the image
-has to be added to or removed from both, and a mismatch between the two is
-refused rather than guessed at. A file added to file_order alone is written into
-the directory its path names, if that directory has room.
-
 Changing a file
 
 A file of the same size goes back where it was, and a smaller one keeps its
-blocks, which the layout saves it from having to find again: the space it no
+blocks: the space it no
 longer fills is left empty, since re-laying out an image is what a file that grew
 asks for, not what one that gave room back does.
 
@@ -162,7 +170,6 @@ impl Codec for Iso9660 {
   }
 
   fn kind(&self) -> CodecKind {
-    // A rebuild is built entirely from the artifacts.
     CodecKind::Rebuild
   }
 
@@ -199,8 +206,7 @@ impl Codec for Iso9660 {
 
   /// Reads the image's files and the layout they sit in.
   ///
-  /// The files lead the artifacts in the order they sit on the disc, after the
-  /// metadata describing that order and the rest of the layout.
+  /// Files are emitted in the order they sit on the disc.
   #[cfg_attr(
     feature = "profiling",
     tracing::instrument(skip_all, fields(codec_id = %self.id(), operation = %"decode"))
@@ -211,67 +217,62 @@ impl Codec for Iso9660 {
     let args = Iso9660CodecArgs::from_args(args)?;
     let reading = volume::read(data, args.out_of_bounds_entries)?;
 
-    let metadata = IsoMetadata {
-      volume_identifier: reading.volume_identifier,
-      file_order: reading.files.iter().map(|file| file.name.clone()).collect(),
-      layout: reading.layout,
-    };
-
-    // The metadata leads, so the manifest records it first and a rebuild finds
-    // it by position.
-    let mut artifacts = Vec::with_capacity(reading.files.len() + 1);
-
-    artifacts.push(DecodedArtifact {
-      name: METADATA_NAME.to_owned(),
-      data: metadata.to_json()?,
-    });
-
-    artifacts.extend(reading.files.into_iter().map(|file| DecodedArtifact {
-      name: file.name,
-      data: file.data,
-    }));
+    let artifacts = reading
+      .files
+      .into_iter()
+      .map(|file| DecodedArtifact {
+        name: file.name,
+        data: file.data,
+      })
+      .collect();
 
     Ok(artifacts)
   }
 
-  /// Rebuilds the image the metadata describes, with the files it was given.
+  /// Rebuilds the pristine image with the files it was given.
   #[cfg_attr(
     feature = "profiling",
     tracing::instrument(skip_all, fields(codec_id = %self.id(), operation = %"encode"))
   )]
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
+    Ok(
+      Self::encode_with_opaque_moves(
+        &pristine,
+        artifacts.iter().map(IsoFile::from).collect(),
+        args,
+      )?
+      .0,
+    )
+  }
+}
+
+impl Iso9660 {
+  pub(crate) fn encode_with_opaque_moves(
+    pristine: &[u8],
+    artifacts: Vec<IsoFile<'_>>,
+    args: Option<&str>,
+  ) -> Result<(Vec<u8>, Vec<OpaqueMove>), CodecError> {
     trace!("Encoding ISO 9660 image");
 
     let Iso9660CodecArgs {
       placement,
-      out_of_bounds_entries: _,
+      out_of_bounds_entries,
     } = Iso9660CodecArgs::from_args(args)?;
 
-    // The metadata describes the image rather than belonging to it.
-    let (metadata_artifact, files) = artifacts.split_first().ok_or_else(|| {
-      CodecError::Message(format!(
-        "Expected an ISO metadata artifact, found none among {} artifacts",
-        artifacts.len()
-      ))
-    })?;
+    let reading = volume::read_layout(pristine, out_of_bounds_entries)?;
+    let metadata = IsoMetadata {
+      volume_identifier: reading.volume_identifier,
+      file_order: reading.files.into_iter().map(|file| file.name).collect(),
+      layout: reading.layout,
+    };
+    let ordered = Self::order(&metadata, artifacts)?;
 
-    let mut names = BTreeSet::new();
-
-    for artifact in files {
-      if !names.insert(artifact.name.as_str()) {
-        return Err(CodecError::DuplicateArtifact(artifact.name.clone()));
-      }
-    }
-
-    let metadata = IsoMetadata::from_json(&metadata_artifact.data)?;
-    let ordered = Self::order(&metadata, files)?;
-
-    rebuild::build(&metadata, &ordered, placement)
+    rebuild::build_with_opaque_moves(&metadata, &ordered, placement)
   }
 }
 
@@ -336,9 +337,15 @@ impl Iso9660 {
   /// twice-named one is ambiguous.
   fn order<'a>(
     metadata: &IsoMetadata,
-    files: &'a [DecodedArtifact],
-  ) -> Result<Vec<&'a DecodedArtifact>, CodecError> {
-    let mut remaining: Vec<&DecodedArtifact> = files.iter().collect();
+    files: Vec<IsoFile<'a>>,
+  ) -> Result<Vec<IsoFile<'a>>, CodecError> {
+    let mut remaining = std::collections::BTreeMap::new();
+    for file in files {
+      let name = file.name;
+      if remaining.insert(name, file).is_some() {
+        return Err(CodecError::DuplicateArtifact(name.to_owned()));
+      }
+    }
     let mut ordered = Vec::with_capacity(remaining.len());
     let mut placed = BTreeSet::new();
 
@@ -351,17 +358,17 @@ impl Iso9660 {
         )));
       }
 
-      let Some(index) = remaining.iter().position(|artifact| artifact.name == *path) else {
+      let Some(file) = remaining.remove(path.as_str()) else {
         return Err(CodecError::Message(format!(
           "ISO metadata names '{path}', which is not an artifact of this decode"
         )));
       };
 
-      ordered.push(remaining.remove(index));
+      ordered.push(file);
     }
 
     // An artifact the metadata does not account for has no recorded place to go.
-    if let Some(unplaced) = remaining.first() {
+    if let Some(unplaced) = remaining.values().next() {
       return Err(CodecError::Message(format!(
         "ISO metadata does not name '{}', which is an artifact of this decode",
         unplaced.name

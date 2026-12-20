@@ -30,20 +30,6 @@ fn stream() -> Vec<u8> {
   ]
 }
 
-fn chained() -> Vec<u8> {
-  let source = super::darc_source();
-  Lz10
-    .encode(
-      Vec::new(),
-      &[super::artifact(
-        super::COMPRESSED,
-        &source,
-      )],
-      None,
-    )
-    .unwrap()
-}
-
 impl CodecE2E for Lz10E2E {
   const CODEC: &'static dyn Codec = &Lz10;
 
@@ -58,28 +44,6 @@ impl CodecE2E for Lz10E2E {
           size: 9,
           sha256: PLAIN_SHA256,
         }],
-      },
-      DecodeGoldenFixture {
-        name: "compressed DARC through the darc preset",
-        input: chained(),
-        args: Some(r#"{"container":"darc"}"#),
-        expected_artifacts: vec![
-          ExpectedArtifact {
-            name: "DARC.json",
-            size: 722,
-            sha256: "28980a2df6586afc0411b0d82bf03f677c0be7f34c32dd2cf5dbdac75dc80ae1",
-          },
-          ExpectedArtifact {
-            name: "files/hello.bin",
-            size: 5,
-            sha256: "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
-          },
-          ExpectedArtifact {
-            name: "files/data/world.bin",
-            size: 17,
-            sha256: "2a5f6aa1f8a9c6364b9ad59d6c4b171dfd26bc66ebd7b46f4d3a21d10c9f246f",
-          },
-        ],
       },
       DecodeGoldenFixture {
         name: "nlzss LZ10 over the dnasdw darctool DARC",
@@ -124,6 +88,7 @@ impl CodecE2E for Lz10E2E {
         super::COMPRESSED,
         PLAIN,
       )],
+      pristine: Vec::new(),
       args: None,
       expected_sha256: "0b272d9add485d82ce4616cf84c5147e8e468f6682ea32971483d28d3068a412",
     })

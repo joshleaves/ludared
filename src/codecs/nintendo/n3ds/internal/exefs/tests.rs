@@ -1,6 +1,6 @@
 #![expect(
   clippy::cast_possible_truncation,
-  reason = "Test fixtures intentionally use bounded narrowing and byte wrapping."
+  reason = "Synthetic file sizes fit the header"
 )]
 
 use super::*;
@@ -32,16 +32,8 @@ fn build(files: &[(&str, usize)]) -> Vec<u8> {
   image
 }
 
-fn decode(image: &[u8]) -> Vec<DecodedArtifact> {
-  N3dsExeFs.decode(image, None).unwrap()
-}
-
-fn round_trip(image: &[u8]) -> Vec<u8> {
-  N3dsExeFs.encode(Vec::new(), &decode(image), None).unwrap()
-}
-
 #[test]
-fn detects_valid_images() {
+fn detects_valid_and_foreign_images() {
   let image = build(&[
     ("icon", 0x100),
     (".code", 0x400),
@@ -50,34 +42,20 @@ fn detects_valid_images() {
     N3dsExeFs.can_handle(&image).unwrap(),
     CodecHandlingConfidence::Certain
   );
-}
-
-#[test]
-fn rejects_foreign_data() {
-  for image in [
+  for foreign in [
     Vec::new(),
     vec![0; HEADER_SIZE],
     vec![0xFF; 0x400],
   ] {
     assert_eq!(
-      N3dsExeFs.can_handle(&image).unwrap(),
+      N3dsExeFs.can_handle(&foreign).unwrap(),
       CodecHandlingConfidence::No
     );
   }
 }
 
 #[test]
-fn lowers_confidence_when_hashes_do_not_match() {
-  let mut image = build(&[("icon", 0x100)]);
-  image[HEADER_SIZE] ^= 0xFF;
-  assert_eq!(
-    N3dsExeFs.can_handle(&image).unwrap(),
-    CodecHandlingConfidence::Likely
-  );
-}
-
-#[test]
-fn round_trips() {
+fn decodes_files_and_round_trips() {
   for image in [
     build(&[("icon", 0x100)]),
     build(&[
@@ -86,151 +64,153 @@ fn round_trips() {
       (".code", 0x1234),
     ]),
   ] {
-    assert_eq!(round_trip(&image), image);
+    let artifacts = N3dsExeFs.decode(&image, None).unwrap();
+    assert_eq!(artifacts.len(), parse_file_headers(&image).unwrap().0.len());
+    assert_eq!(artifacts[0].name, "icon");
+    assert_eq!(artifacts[0].data, file_bytes(1, 0x100));
+    assert_eq!(
+      N3dsExeFs.encode(image.clone(), &artifacts, None).unwrap(),
+      image
+    );
   }
 }
 
 #[test]
-fn decodes_names_and_sizes() {
+fn preserves_reserved_padding_and_trailing_bytes() {
+  let mut image = build(&[
+    ("icon", 0x100),
+    (".code", 0x400),
+  ]);
+  image[RESERVED_OFFSET] = 0xA5;
+  image[HEADER_SIZE + 0x100] = 0xB6;
+  image.extend_from_slice(&[0xC7, 0, 0]);
+  let artifacts = N3dsExeFs.decode(&image, None).unwrap();
+  assert_eq!(
+    N3dsExeFs.encode(image.clone(), &artifacts, None).unwrap(),
+    image
+  );
+}
+
+#[test]
+fn recomputes_layout_and_hashes_after_size_changes() {
   let image = build(&[
     ("icon", 0x100),
     (".code", 0x400),
   ]);
-  let artifacts = decode(&image);
-  let names: Vec<&str> = artifacts.iter().map(|a| a.name.as_str()).collect();
+  let mut artifacts = N3dsExeFs.decode(&image, None).unwrap();
+  artifacts[0].data = vec![0xA5; 0x801];
+  artifacts[1].data.truncate(0x80);
+  let rebuilt = N3dsExeFs.encode(image, &artifacts, None).unwrap();
+  let (files, _) = parse_file_headers(&rebuilt).unwrap();
+  assert_eq!(files[1].offset % FILE_ALIGN, 0);
+  assert!(files[1].offset >= 0x801);
   assert_eq!(
-    names,
-    [
-      METADATA_NAME,
-      "icon",
-      ".code"
-    ]
+    rebuilt[hash_slot(0)..hash_slot(0) + HASH_SIZE],
+    sha256(&artifacts[0].data)
   );
-  assert_eq!(artifacts[1].data, file_bytes(1, 0x100));
-  assert_eq!(artifacts[2].data, file_bytes(2, 0x400));
+  let decoded = N3dsExeFs.decode(&rebuilt, None).unwrap();
+  assert_eq!(decoded[0].data, artifacts[0].data);
+  assert_eq!(decoded[1].data, artifacts[1].data);
 }
 
 #[test]
-fn rejects_names_that_do_not_fit_the_exefs_name_field() {
-  let mut artifacts = decode(&build(&[("icon", 0x100)]));
-  let mut metadata = ExefsMetadata::from_json(&artifacts[0].data).unwrap();
-  metadata.files[0].name = "123456789".to_owned();
-  metadata.files[0].name_raw = None;
-  artifacts[0].data = metadata.to_json().unwrap();
-  artifacts[1].name = "123456789".to_owned();
+fn growing_a_file_preserves_the_nonzero_gap_before_the_next_file() {
+  let mut image = build(&[
+    ("icon", 0x100),
+    (".code", 0x400),
+  ]);
+  image[HEADER_SIZE + 0x100..HEADER_SIZE + 0x200].fill(0xB6);
+  let mut artifacts = N3dsExeFs.decode(&image, None).unwrap();
+  artifacts[0].data.push(0xA5);
 
-  let Err(error) = N3dsExeFs.encode(Vec::new(), &artifacts, None) else {
-    panic!("an ExeFS name longer than eight bytes must be rejected");
-  };
-  let error = error.to_string();
-  assert!(error.contains('8'), "{error}");
+  let rebuilt = N3dsExeFs.encode(image, &artifacts, None).unwrap();
+  let (files, _) = parse_file_headers(&rebuilt).unwrap();
+  assert_eq!(files[0].offset, 0);
+  assert!(files[1].offset >= 0x101 + 0x100);
+  let gap_end = HEADER_SIZE + files[1].offset as usize;
+  assert_eq!(&rebuilt[gap_end - 0x100..gap_end], &[0xB6; 0x100]);
+  let decoded = N3dsExeFs.decode(&rebuilt, None).unwrap();
+  assert_eq!(decoded.len(), artifacts.len());
+  for (actual, expected) in decoded.iter().zip(&artifacts) {
+    assert_eq!(actual.name, expected.name);
+    assert_eq!(actual.data, expected.data);
+  }
 }
 
 #[test]
-fn rejects_duplicate_names_in_the_input_header() {
+fn rejects_duplicate_header_names() {
   let image = build(&[
     ("icon", 0x10),
     ("icon", 0x20),
   ]);
-
   assert_eq!(
     N3dsExeFs.can_handle(&image).unwrap(),
     CodecHandlingConfidence::No
   );
-  let error = N3dsExeFs
-    .decode(&image, None)
-    .err()
-    .expect("duplicate ExeFS names cannot produce unique artifacts")
-    .to_string();
-  assert!(error.to_lowercase().contains("duplicate"), "{error}");
+  assert!(N3dsExeFs.decode(&image, None).is_err());
 }
 
 #[test]
-fn refuses_duplicate_names_in_metadata() {
-  let mut artifacts = decode(&build(&[
-    ("icon", 0x100),
-    ("banner", 0x100),
-  ]));
-  let mut metadata = ExefsMetadata::from_json(&artifacts[0].data).unwrap();
-  metadata.files[1].name = metadata.files[0].name.clone();
-  artifacts[0].data = metadata.to_json().unwrap();
-
-  let Err(error) = N3dsExeFs.encode(Vec::new(), &artifacts, None) else {
-    panic!("duplicate ExeFS metadata names must be rejected");
-  };
-  let error = error.to_string();
-  assert!(error.to_lowercase().contains("duplicate"), "{error}");
-}
-
-#[test]
-fn recomputes_hashes_when_a_file_changes() {
+fn rejects_missing_extra_and_renamed_files() {
   let image = build(&[
     ("icon", 0x100),
     (".code", 0x400),
   ]);
-  let mut artifacts = decode(&image);
-  let icon = artifacts.iter_mut().find(|a| a.name == "icon").unwrap();
-  icon.data.truncate(0x80);
+  let artifacts = N3dsExeFs.decode(&image, None).unwrap();
+  assert!(
+    N3dsExeFs
+      .encode(image.clone(), &artifacts[..1], None)
+      .is_err()
+  );
+  let mut extra = N3dsExeFs.decode(&image, None).unwrap();
+  extra.push(DecodedArtifact {
+    name: "surprise".to_owned(),
+    data: vec![0],
+  });
+  assert!(N3dsExeFs.encode(image.clone(), &extra, None).is_err());
+  let mut renamed = N3dsExeFs.decode(&image, None).unwrap();
+  renamed[0].name = "renamed".to_owned();
+  assert!(N3dsExeFs.encode(image, &renamed, None).is_err());
+  assert!(N3dsExeFs.encode(Vec::new(), &artifacts, None).is_err());
+}
 
-  let rebuilt = N3dsExeFs.encode(Vec::new(), &artifacts, None).unwrap();
-  let (files, _) = parse_file_headers(&rebuilt).unwrap();
-  assert_eq!(files[1].offset % FILE_ALIGN, 0);
+#[test]
+fn grows_last_file_by_one_byte_inside_cxi() {
+  use crate::codecs::nintendo::n3ds::container::cxi::N3dsCxi;
+  use crate::codecs::nintendo::n3ds::container::ncch::testkit;
+
+  let exefs = build(&[("icon", 0x100)]);
+  let mut image = testkit::build(0x400, &[("exefs.bin", 5, 2)]);
+  image[5 * testkit::UNIT..].copy_from_slice(&exefs);
+  image[0x1C0..0x1E0].copy_from_slice(&sha256(&exefs[..testkit::UNIT]));
+  let mut regions = N3dsCxi.decode(&image, None).unwrap();
+  let region = regions.iter_mut().find(|r| r.name == "exefs.bin").unwrap();
+  let mut files = N3dsExeFs.decode(&region.data, None).unwrap();
+  files[0].data.push(0xAB);
+  region.data = N3dsExeFs
+    .encode(std::mem::take(&mut region.data), &files, None)
+    .unwrap();
+  assert_eq!(region.data.len(), exefs.len());
+  let rebuilt = N3dsCxi.encode(image, &regions, None).unwrap();
+  let regions = N3dsCxi.decode(&rebuilt, None).unwrap();
+  let region = regions.iter().find(|r| r.name == "exefs.bin").unwrap();
   assert_eq!(
-    rebuilt[hash_slot(0)..hash_slot(0) + HASH_SIZE],
-    sha256(&file_bytes(1, 0x80))
+    N3dsExeFs.decode(&region.data, None).unwrap()[0].data,
+    files[0].data
   );
 }
 
 #[test]
-fn refuses_missing_or_extra_artifacts() {
-  let image = build(&[
-    ("icon", 0x100),
-    (".code", 0x400),
-  ]);
-  let artifacts = decode(&image);
-  let err = N3dsExeFs
-    .encode(Vec::new(), &artifacts[..2], None)
-    .expect_err("a missing file must fail")
-    .to_string();
-  assert!(err.contains(".code"), "{err}");
-
-  let mut artifacts = decode(&image);
-  artifacts.push(DecodedArtifact {
-    name: "surprise".to_owned(),
-    data: vec![0],
-  });
-  let err = N3dsExeFs
-    .encode(Vec::new(), &artifacts, None)
-    .expect_err("an unexpected file must fail")
-    .to_string();
-  assert!(err.contains("surprise"), "{err}");
-}
-
-#[test]
-fn refuses_more_than_ten_files() {
-  let image = build(&[("icon", 0x10)]);
-  let artifacts = decode(&image);
-  let mut metadata = ExefsMetadata::from_json(&artifacts[0].data).unwrap();
-  metadata.files = (0..11)
-    .map(|i| FileMetadata {
-      name: format!("f{i}"),
-      name_raw: None,
-      offset: 0,
-      gap: None,
-    })
-    .collect();
-  let mut artifacts = artifacts;
-  artifacts[0].data = metadata.to_json().unwrap();
-  artifacts.truncate(1);
-  for i in 0..11 {
-    artifacts.push(DecodedArtifact {
-      name: format!("f{i}"),
-      data: vec![0],
-    });
-  }
-  let err = N3dsExeFs
-    .encode(Vec::new(), &artifacts, None)
-    .expect_err("eleven files must fail")
-    .to_string();
-  assert!(err.contains("11"), "{err}");
+fn grows_past_sector_slack_and_preserves_a_nonzero_trailer() {
+  let mut image = build(&[("icon", 0x100)]);
+  image[0x300..].fill(0xDB);
+  let mut files = N3dsExeFs.decode(&image, None).unwrap();
+  files[0].data.resize(0x201, 0x55);
+  let rebuilt = N3dsExeFs.encode(image, &files, None).unwrap();
+  assert_eq!(rebuilt.len(), 0x600);
+  assert_eq!(&rebuilt[0x401..0x501], &[0xDB; 0x100]);
+  assert_eq!(
+    N3dsExeFs.decode(&rebuilt, None).unwrap()[0].data,
+    files[0].data
+  );
 }

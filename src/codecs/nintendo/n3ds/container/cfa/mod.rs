@@ -55,11 +55,11 @@ impl Codec for N3dsCfa {
   }
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
     NcchCodecArgs::from_args(args)?;
-    NcchEngine::encode(artifacts, Some(NcchVariant::Cfa))
+    NcchEngine::encode(&pristine, artifacts, Some(NcchVariant::Cfa))
   }
 }

@@ -27,33 +27,11 @@ impl CodecE2E for CiaE2E {
       name: "synthetic CIA",
       input: source_for(SOURCE),
       args: None,
-      expected_artifacts: vec![
-        ExpectedArtifact {
-          name: "CIA.json",
-          size: 16678,
-          sha256: "fa59000d9e4a7e83da9e3ea96d58cf3cb2f98ca27d782c6e7116d5aa9dc3a2ab",
-        },
-        ExpectedArtifact {
-          name: "certchain.bin",
-          size: 2304,
-          sha256: "678cf68d25cd2ffeaea2b3e6ea3c1fb920152d00399326e58ddaae6201498953",
-        },
-        ExpectedArtifact {
-          name: "ticket.bin",
-          size: 1024,
-          sha256: "3cac1ce6b3157db0536a073d047d00de410176a2503f986f10444798e430fa51",
-        },
-        ExpectedArtifact {
-          name: "tmd.bin",
-          size: 2868,
-          sha256: "007fb4c9ce785871dfcd64e2f0b34577d13fb5a30dc468d9cdc85da998f431b8",
-        },
-        ExpectedArtifact {
-          name: "content0.bin",
-          size: 4660,
-          sha256: "659e2d221aa04c3c10f8183dd5d39b1a47bc1e7c793ad8e7f85e28b78a0c29d5",
-        },
-      ],
+      expected_artifacts: vec![ExpectedArtifact {
+        name: "content0.bin",
+        size: 4660,
+        sha256: "659e2d221aa04c3c10f8183dd5d39b1a47bc1e7c793ad8e7f85e28b78a0c29d5",
+      }],
     })
   }
 
@@ -62,6 +40,7 @@ impl CodecE2E for CiaE2E {
     std::iter::once(EncodeGoldenFixture {
       name: "synthetic CIA",
       artifacts,
+      pristine: source_for(SOURCE),
       args: None,
       expected_sha256: SOURCE_SHA256,
     })

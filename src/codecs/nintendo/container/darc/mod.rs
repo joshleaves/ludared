@@ -20,13 +20,13 @@
 
 use super::super::n3ds::common::align_up;
 use super::{
-  Endian, FILES_PREFIX, Gap, collect_gaps, decode_hex, is_zero_u64, join_trailing, split_trailing,
+  Endian, FILES_PREFIX, Gap, collect_gaps, decode_hex, join_trailing, split_trailing,
   validate_file_paths, write_gaps,
 };
 use crate::codecs::errors::CodecError;
 use crate::codecs::{Codec, CodecHandlingConfidence, CodecKind, DecodedArtifact, LudaredCodecArgs};
 use log::{debug, trace};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::collections::HashSet;
 
@@ -37,22 +37,18 @@ const CODEC_ID: &str = "std/nintendo/container/darc";
 const CODEC_NAME: &str = "Nintendo DARC archive";
 const CODEC_DESC: &str = r#"Nintendo DARC archive
 
-Extracts a DARC archive into:
-- DARC.json: header fields, table order, UTF-16 name bytes and file layout,
-  including any non-zero padding, so an unmodified rebuild stays byte-identical.
-- One artifact per file, under files/ with its full path.
+Extracts a DARC archive into one artifact per file, under files/ with its full
+path. Folders and the optional leading "." entry carry no data and are omitted
+from the decoded artifacts.
 
 The header can be big- or little-endian; the byte-order marker is preserved.
-Folders and the optional leading "." entry are described in DARC.json rather
-than emitted as artifacts, because they carry no data.
 
-Rebuilding preserves the decoded table order, name area and file offsets while
-they still fit the artifacts. Files can grow into available padding. If an
-edited table no longer fits or file ranges conflict, the data area is relaid
-out using repeated padding patterns observed in the source archive; files
-without sufficient evidence use 4-byte alignment. Names that are not valid
-UTF-16 keep their raw bytes in
-DARC.json.
+Rebuilding reads header fields, table order, UTF-16 name bytes, non-zero
+padding and alignment evidence from the pristine archive, preserving file
+offsets while they still fit the artifacts. Files can grow into available
+padding. If file ranges conflict, the data area is relaid out using repeated
+padding patterns observed in the source archive; files without sufficient
+evidence use 4-byte alignment.
 
 No arguments.
 "#;
@@ -65,7 +61,6 @@ const NAME_MASK: u32 = 0x00FF_FFFF;
 const FALLBACK_DATA_ALIGN: u64 = 4;
 const MIN_ALIGNMENT_EVIDENCE: usize = 3;
 const MAX_INFERRED_ALIGNMENT: u64 = 1 << 31;
-const METADATA_NAME: &str = "DARC.json";
 
 pub(crate) struct Darc;
 
@@ -75,41 +70,32 @@ pub(crate) struct DarcCodecArgs {}
 
 impl LudaredCodecArgs for DarcCodecArgs {}
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EntryKind {
   File,
   Folder,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct EntryMetadata {
-  #[serde(rename = "type")]
   kind: EntryKind,
   /// Full path of the containing folder ("" for the root's children).
   parent: String,
   /// UTF-8 view of the UTF-16 name.
   name: String,
   /// Raw UTF-16 bytes when they do not round-trip through UTF-8.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   name_raw: Option<String>,
   /// Offset within the name area, as decoded.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   name_offset: Option<u32>,
   /// Absolute offset within the archive (files only).
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   data_offset: Option<u32>,
   /// Size in bytes as decoded (files only).
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   size: Option<u32>,
   /// Alignment supported by repeated padding evidence in the decoded layout.
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   data_alignment: Option<u32>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct DarcMetadata {
   endian: Endian,
   header_size: u16,
@@ -117,45 +103,25 @@ struct DarcMetadata {
   table_offset: u32,
   data_offset: u32,
   /// Bytes between the fixed header and the table; empty when all zero.
-  #[serde(default, skip_serializing_if = "String::is_empty")]
   prefix: String,
   /// Raw name area; empty only when the archive has no names.
-  #[serde(default)]
   name_area: String,
   /// Bytes between the name area and the data area; empty when all zero.
-  #[serde(default, skip_serializing_if = "String::is_empty")]
   table_padding: String,
   /// Length of the data area.
   data_size: u32,
   /// Non-zero bytes between file data.
-  #[serde(default, skip_serializing_if = "Vec::is_empty")]
   gaps: Vec<Gap>,
   /// Bytes after the archive's declared file size, when any is non-zero.
-  #[serde(default, skip_serializing_if = "String::is_empty")]
   trailing: String,
   /// Length of the zero padding after the declared file size.
-  #[serde(default, skip_serializing_if = "is_zero_u64")]
   trailing_zeros: u64,
   /// Whether entry 1 is the transparent "." folder.
   dot_entry: bool,
   root_name_offset: u32,
-  #[serde(default, skip_serializing_if = "Option::is_none")]
   dot_name_offset: Option<u32>,
   /// Real entries in physical table order, excluding the root and "." entries.
   entries: Vec<EntryMetadata>,
-}
-
-impl DarcMetadata {
-  fn to_json(&self) -> Result<Vec<u8>, CodecError> {
-    serde_json::to_vec_pretty(self)
-      .map_err(|err| CodecError::Message(format!("Could not write the DARC metadata: {err}")))
-  }
-
-  fn from_json(json: &[u8]) -> Result<Self, CodecError> {
-    serde_json::from_slice(json).map_err(|err| {
-      CodecError::Message(format!("Could not read the DARC metadata artifact: {err}"))
-    })
-  }
 }
 
 /// The fixed archive header that precedes the entry table.
@@ -695,6 +661,79 @@ fn relocate_gaps(
   Ok(relocated)
 }
 
+fn extract_metadata(data: &[u8]) -> Result<DarcMetadata, CodecError> {
+  let parsed = parse(data)?;
+  let mut ranges = file_ranges(&parsed)?;
+  let header = &parsed.header;
+
+  let name_area = data
+    .get(parsed.name_area_start..parsed.name_area_start + parsed.name_area_len)
+    .ok_or_else(|| CodecError::Message("DARC name area exceeds the input".to_owned()))?;
+  let table_end = header.table_offset as usize + header.table_size as usize;
+  let data_offset = header.data_offset as usize;
+  let file_size = header.file_size as usize;
+
+  let mut entries = Vec::with_capacity(parsed.entries.len());
+  let first = if parsed.dot_entry { 2 } else { 1 };
+  let root_name_offset = parsed.entries[0].name_offset;
+  let dot_name_offset = parsed.dot_entry.then(|| parsed.entries[1].name_offset);
+
+  for index in first..parsed.entries.len() {
+    let entry = &parsed.entries[index];
+    let path = &parsed.paths[index];
+    if entry.is_folder {
+      entries.push(EntryMetadata {
+        kind: EntryKind::Folder,
+        parent: parent_path(path).to_owned(),
+        name: entry.name.clone(),
+        name_raw: entry.name_raw.clone(),
+        name_offset: Some(entry.name_offset),
+        data_offset: None,
+        size: None,
+        data_alignment: None,
+      });
+      continue;
+    }
+
+    entries.push(EntryMetadata {
+      kind: EntryKind::File,
+      parent: parent_path(path).to_owned(),
+      name: entry.name.clone(),
+      name_raw: entry.name_raw.clone(),
+      name_offset: Some(entry.name_offset),
+      data_offset: Some(entry.second),
+      size: Some(entry.third),
+      data_alignment: None,
+    });
+  }
+
+  let prefix = &data[HEADER_SIZE..header.table_offset as usize];
+  let table_padding = &data[table_end..data_offset];
+  let (trailing, trailing_zeros) = split_trailing(&data[file_size..]);
+  let inferred_alignments = infer_data_alignments(&entries, u64::from(header.data_offset));
+  for (entry, alignment) in entries.iter_mut().zip(inferred_alignments) {
+    entry.data_alignment = alignment;
+  }
+  Ok(DarcMetadata {
+    endian: header.endian,
+    header_size: header.header_size,
+    version: header.version,
+    table_offset: header.table_offset,
+    data_offset: header.data_offset,
+    prefix: hex_or_empty(prefix),
+    name_area: hex::encode(name_area),
+    table_padding: hex_or_empty(table_padding),
+    data_size: header.file_size - header.data_offset,
+    gaps: collect_gaps(data, data_offset, file_size, &mut ranges)?,
+    trailing,
+    trailing_zeros,
+    dot_entry: parsed.dot_entry,
+    root_name_offset,
+    dot_name_offset,
+    entries,
+  })
+}
+
 fn name_matches(name_area: &[u8], offset: u32, raw: &[u8], endian: Endian) -> bool {
   let offset = offset as usize;
   let Some(name) = name_area.get(offset..offset + raw.len()) else {
@@ -815,36 +854,15 @@ impl Codec for Darc {
     trace!("Decoding Nintendo DARC archive");
     let _args = DarcCodecArgs::from_args(args)?;
     let parsed = parse(data)?;
-    let mut ranges = file_ranges(&parsed)?;
-    let header = &parsed.header;
+    file_ranges(&parsed)?;
 
-    let name_area = data
-      .get(parsed.name_area_start..parsed.name_area_start + parsed.name_area_len)
-      .ok_or_else(|| CodecError::Message("DARC name area exceeds the input".to_owned()))?;
-    let table_end = header.table_offset as usize + header.table_size as usize;
-    let data_offset = header.data_offset as usize;
-    let file_size = header.file_size as usize;
-
-    let mut entries = Vec::with_capacity(parsed.entries.len());
-    let mut artifacts = Vec::with_capacity(parsed.entries.len() + 1);
+    let mut artifacts = Vec::with_capacity(parsed.entries.len());
     let first = if parsed.dot_entry { 2 } else { 1 };
-    let root_name_offset = parsed.entries[0].name_offset;
-    let dot_name_offset = parsed.dot_entry.then(|| parsed.entries[1].name_offset);
 
     for index in first..parsed.entries.len() {
       let entry = &parsed.entries[index];
       let path = &parsed.paths[index];
       if entry.is_folder {
-        entries.push(EntryMetadata {
-          kind: EntryKind::Folder,
-          parent: parent_path(path).to_owned(),
-          name: entry.name.clone(),
-          name_raw: entry.name_raw.clone(),
-          name_offset: Some(entry.name_offset),
-          data_offset: None,
-          size: None,
-          data_alignment: None,
-        });
         continue;
       }
 
@@ -858,55 +876,12 @@ impl Codec for Darc {
           "DARC file {path:?} range {start:#x}..{end:#x} exceeds the input"
         ))
       })?;
-      entries.push(EntryMetadata {
-        kind: EntryKind::File,
-        parent: parent_path(path).to_owned(),
-        name: entry.name.clone(),
-        name_raw: entry.name_raw.clone(),
-        name_offset: Some(entry.name_offset),
-        data_offset: Some(entry.second),
-        size: Some(entry.third),
-        data_alignment: None,
-      });
       artifacts.push(DecodedArtifact {
         name: format!("{FILES_PREFIX}{path}"),
         data: bytes.to_vec(),
       });
     }
 
-    let prefix = &data[HEADER_SIZE..header.table_offset as usize];
-    let table_padding = &data[table_end..data_offset];
-    let (trailing, trailing_zeros) = split_trailing(&data[file_size..]);
-    let inferred_alignments = infer_data_alignments(&entries, u64::from(header.data_offset));
-    for (entry, alignment) in entries.iter_mut().zip(inferred_alignments) {
-      entry.data_alignment = alignment;
-    }
-    let metadata = DarcMetadata {
-      endian: header.endian,
-      header_size: header.header_size,
-      version: header.version,
-      table_offset: header.table_offset,
-      data_offset: header.data_offset,
-      prefix: hex_or_empty(prefix),
-      name_area: hex::encode(name_area),
-      table_padding: hex_or_empty(table_padding),
-      data_size: header.file_size - header.data_offset,
-      gaps: collect_gaps(data, data_offset, file_size, &mut ranges)?,
-      trailing,
-      trailing_zeros,
-      dot_entry: parsed.dot_entry,
-      root_name_offset,
-      dot_name_offset,
-      entries,
-    };
-
-    artifacts.insert(
-      0,
-      DecodedArtifact {
-        name: METADATA_NAME.to_owned(),
-        data: metadata.to_json()?,
-      },
-    );
     Ok(artifacts)
   }
 
@@ -916,23 +891,14 @@ impl Codec for Darc {
   )]
   fn encode(
     &self,
-    _: Vec<u8>,
+    pristine: Vec<u8>,
     artifacts: &[DecodedArtifact],
     args: Option<&str>,
   ) -> Result<Vec<u8>, CodecError> {
     trace!("Encoding Nintendo DARC archive");
     let _args = DarcCodecArgs::from_args(args)?;
 
-    let (metadata_artifact, file_artifacts) = artifacts.split_first().ok_or_else(|| {
-      CodecError::Message(format!("Expected a {METADATA_NAME} artifact, found none"))
-    })?;
-    if metadata_artifact.name != METADATA_NAME {
-      return Err(CodecError::Message(format!(
-        "Expected the first artifact to be {METADATA_NAME}, found {}",
-        metadata_artifact.name
-      )));
-    }
-    let metadata = DarcMetadata::from_json(&metadata_artifact.data)?;
+    let metadata = extract_metadata(&pristine)?;
     let endian = metadata.endian;
 
     if usize::from(metadata.header_size) < HEADER_SIZE {
@@ -1033,7 +999,7 @@ impl Codec for Darc {
       .iter()
       .filter(|entry| entry.kind == EntryKind::File)
       .collect();
-    let contents = match_artifacts(&file_entries, file_artifacts)?;
+    let contents = match_artifacts(&file_entries, artifacts)?;
     let file_paths: Vec<String> = file_entries
       .iter()
       .map(|entry| metadata_file_path(entry))

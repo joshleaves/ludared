@@ -29,11 +29,6 @@ impl CodecE2E for RomfsE2E {
       args: None,
       expected_artifacts: vec![
         ExpectedArtifact {
-          name: "RomFS.json",
-          size: 879,
-          sha256: "156e9a5cd9a38005322a840bd123c30978a4c844ba73acb92eaee2b3b74ab133",
-        },
-        ExpectedArtifact {
           name: "files/hello.bin",
           size: 8,
           sha256: "65c3bb15cd47fb62e4a29d549d7ccb7969c4bc80eb0ac42b7368914e8ec55061",
@@ -52,6 +47,7 @@ impl CodecE2E for RomfsE2E {
     std::iter::once(EncodeGoldenFixture {
       name: "synthetic RomFS",
       artifacts,
+      pristine: source_for(SOURCE),
       args: None,
       expected_sha256: SOURCE_SHA256,
     })
